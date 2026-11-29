@@ -7,6 +7,7 @@ import type { LlmPort, LlmRequest } from "../../src/index.ts";
 import {
 	asksQuestion,
 	createAgendaAgent,
+	REQUESTED_RESEARCH_TTL_MS,
 	RESEARCH_TTL_MS,
 	type AgendaDeps,
 	type AgendaSnapshot,
@@ -2144,6 +2145,27 @@ describe("agenda agent", () => {
 			promised: true,
 			text: "調べておくと言った「京都の朝」は、うまく調べられなかった",
 		});
+	});
+
+	test("2026-11-28: a research the user asked for counts as running for 20 minutes, not 10", async () => {
+		const agent = make({ llm: scripted({ plan: () => plan() }).llm });
+		agent.observe({
+			id: "u1",
+			who: "user",
+			text: "京都の朝を詳しく調べて",
+			at: 0,
+		});
+		agent.requestResearch({ text: "京都の朝", at: 0 });
+		const out = await agent.step(0, () => ({ busy: true }), sig());
+		expect(out.tickets.map((x) => x.kind)).toEqual(["research"]);
+		await agent.step(RESEARCH_TTL_MS + 1, () => ({ busy: true }), sig());
+		expect(agent.view().items.find((i) => i.text === "京都の朝")).toMatchObject(
+			{ status: "doing" },
+		);
+		await agent.step(REQUESTED_RESEARCH_TTL_MS, () => ({ busy: true }), sig());
+		expect(agent.view().items.find((i) => i.text === "京都の朝")).toMatchObject(
+			{ status: "failed" },
+		);
 	});
 
 	test("review 2026-11-10: the promises still open and the quiet outlive a restart; working memory does not", async () => {

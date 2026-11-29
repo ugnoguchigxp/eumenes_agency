@@ -151,7 +151,9 @@ export interface GoalCheckAuthorization {
 	readonly expectationDigest?: string;
 }
 
-export interface GoalPermitScope {
+export type GoalPermitScope = FileGoalPermitScope | WorkspaceGoalPermitScope;
+
+interface FileGoalPermitScope {
 	readonly version: 1;
 	readonly basis:
 		| { readonly kind: "message"; readonly sourceRefs: readonly string[] }
@@ -161,6 +163,19 @@ export interface GoalPermitScope {
 	readonly readablePaths: readonly string[];
 	readonly writablePaths: readonly string[];
 	readonly checks: readonly GoalCheckAuthorization[];
+	readonly expiresAtMs: number | null;
+	readonly limits?: Readonly<Record<string, number>>;
+}
+
+/** Authority over the host's ordinary working directory, with the runner's ordinary tool rules. */
+interface WorkspaceGoalPermitScope {
+	readonly version: 2;
+	readonly basis: { readonly kind: "policy"; readonly revision: string };
+	readonly workspaceRef: string;
+	readonly baselineCommit?: never;
+	readonly readablePaths: readonly [];
+	readonly writablePaths: readonly [];
+	readonly checks: readonly [];
 	readonly expiresAtMs: number | null;
 	readonly limits?: Readonly<Record<string, number>>;
 }

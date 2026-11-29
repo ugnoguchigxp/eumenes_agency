@@ -27,7 +27,7 @@ import type {
 } from "./goal-progress-contracts.ts";
 import type { GoalAccess, GoalSource, StoredGoal } from "./goal-store.ts";
 import {
-	applyReadPolicy,
+	applyGoalPolicy,
 	insertGoalPermit,
 	matchesPolicy,
 	permitForOperation,
@@ -620,8 +620,9 @@ export function createGoalProgressStore(owners: {
 			if (!progress) throw new Error("goal_state_conflict");
 			const prior = permitForOperation(db, key.principal, grant.operationKey);
 			if (
-				grant.scope.basis.kind === "policy" &&
-				grant.scope.writablePaths.length
+				grant.scope.version !== 1 ||
+				(grant.scope.basis.kind === "policy" &&
+					grant.scope.writablePaths.length)
 			)
 				throw new Error("goal_policy_write_forbidden");
 			if (prior) {
@@ -665,7 +666,9 @@ export function createGoalProgressStore(owners: {
 		) {
 			const progress = active(db, access, key);
 			if (!progress) return { status: "stale" as const };
-			const result = applyReadPolicy(db, progress, policy);
+			if (policy.scope.version !== 1)
+				throw new Error("goal_policy_read_required");
+			const result = applyGoalPolicy(db, progress, policy);
 			if (result.status !== "applied") return { ...result, progress };
 			const advanced = advance(db, progress, {
 				phase: progress.currentWorkId
@@ -706,7 +709,7 @@ export function createGoalProgressStore(owners: {
 					revokeGoalPermit(db, existing, "configuration");
 			}
 			for (const policy of configuration.policies)
-				applyReadPolicy(db, progress, policy);
+				applyGoalPolicy(db, progress, policy);
 			const phase =
 				progress.currentWorkId || progress.phase === "verifying"
 					? progress.phase

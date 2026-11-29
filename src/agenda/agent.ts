@@ -12,7 +12,7 @@ import {
 	defaultSpeechIntervalSec,
 	IDLE_PLAN_MS,
 	RESEARCH_RETRY_MS,
-	RESEARCH_TTL_MS,
+	researchTtlMs,
 	TOPIC_RECENT_MS,
 	WRITE_AHEAD_MS,
 	speechIntervals,
@@ -580,7 +580,10 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			if (st.stopped) return { ...base, skipped: "stopped" };
 			endQuiet(st, now);
 			// The researcher's time limit only: an assignment's deadline is the host's.
-			if (st.researching && st.researching.at + RESEARCH_TTL_MS <= now) {
+			if (
+				st.researching &&
+				st.researching.at + researchTtlMs(st.researching.ticket) <= now
+			) {
 				const t = st.researching.ticket;
 				st.issued.delete(t.id);
 				st.researching = null;
@@ -701,7 +704,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 									: now,
 							),
 						);
-			} else times.push(st.researching.at + RESEARCH_TTL_MS);
+			} else
+				times.push(st.researching.at + researchTtlMs(st.researching.ticket));
 			// A line written ahead is said when speech opens for it; else the next is written ahead
 			// of the gap since the agent last spoke (not of a quiet: nothing is written while it lasts).
 			const ahead = speechQuiet(st, now) ? 0 : WRITE_AHEAD_MS;

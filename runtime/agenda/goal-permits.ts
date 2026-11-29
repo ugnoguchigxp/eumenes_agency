@@ -52,7 +52,8 @@ export function decodePermit({
 	...row
 }: PermitRow): GoalPermit {
 	const scope = JSON.parse(scopeJson) as GoalPermitScope;
-	if (scope.version !== 1) throw new Error("goal_permit_version_unknown");
+	if (scope.version !== 1 && scope.version !== 2)
+		throw new Error("goal_permit_version_unknown");
 	return {
 		...row,
 		scope,
@@ -86,6 +87,16 @@ export function permitForOperation(
 }
 
 export function normalizedPermitScope(scope: GoalPermitScope): GoalPermitScope {
+	if (scope.version === 2)
+		return {
+			version: 2,
+			basis: { kind: "policy", revision: scope.basis.revision },
+			workspaceRef: scope.workspaceRef,
+			readablePaths: [],
+			writablePaths: [],
+			checks: [],
+			expiresAtMs: scope.expiresAtMs,
+		};
 	const sorted = (values: readonly string[]) => [...new Set(values)].sort();
 	return {
 		version: 1,
@@ -178,22 +189,40 @@ export function matchesPolicy(permit: GoalPermit, policy: GoalReadPolicyGrant) {
 	);
 }
 
-export function applyReadPolicy(
+export function applyGoalPolicy(
 	db: Database,
 	row: GoalProgress,
 	policy: GoalReadPolicyGrant,
 ) {
+	const workspace = policy.scope.version === 2;
 	if (
 		!policy.policyKey ||
 		!policy.policyGeneration ||
 		policy.scope.basis.kind !== "policy" ||
 		policy.scope.writablePaths.length ||
-		policy.impact !== "read"
+		policy.impact !== (workspace ? "workspace" : "read") ||
+		(workspace &&
+			(policy.scope.readablePaths.length ||
+				policy.scope.checks.length ||
+				policy.scope.baselineCommit !== undefined))
 	)
-		throw new Error("goal_policy_read_required");
-	const matches = readGoalPermits(db, row).filter((permit) =>
-		matchesPolicy(permit, policy),
-	);
+		throw new Error("goal_policy_scope_invalid");
+	const permits = readGoalPermits(db, row);
+	const matches = permits.filter((permit) => matchesPolicy(permit, policy));
+	if (
+		workspace &&
+		permits.some(
+			(permit) =>
+				(permit.scope.basis.kind === "message" &&
+					(!permit.revoked || permit.revocationReason === "user")) ||
+				(permit.workspace === policy.workspace &&
+					permit.revocationReason === "user"),
+		)
+	) {
+		const active = matches.find((permit) => !permit.revoked);
+		if (active) revokeGoalPermit(db, active, "configuration");
+		return { status: "suppressed" } as const;
+	}
 	const current = matches.find((permit) => !permit.revoked);
 	if (current?.policyGeneration === policy.policyGeneration) {
 		if (permitSpec(current) !== permitSpec(policy))

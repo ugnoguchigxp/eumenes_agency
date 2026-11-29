@@ -54,7 +54,7 @@ const tools: readonly ToolDefinition[] = [
 			properties: {
 				request: {
 					type: "string",
-					description: "調べる対象、条件、利用者が指定した詳しさを一文で",
+					description: "調べる対象と条件を一文で",
 				},
 				askedByUser: {
 					type: "boolean",
@@ -379,7 +379,7 @@ export function agendaReplySystem(
 		"",
 		"【あなたの仕組み】",
 		"- 利用者について覚えていることは「記憶」、調べもの担当がまとめたものは「メモ」として、参照資料「あなたの今の状態」にあります。それがあなたの知識です。",
-		`- 調べものは ${START_PREPARATION} で担当に頼みます。実行中なら次に回り、結果はメモになります。指定がなければ短めです。詳しさの希望があれば対象・条件とともに request に残し、詳しさだけを聞き返しません。`,
+		`- 調べものは ${START_PREPARATION} で担当に頼みます。実行中なら次に回り、結果はメモになります。調べ方を聞き返さずに頼みます。`,
 		`- メモは ${SHOW_NOTE} で表示できます。`,
 		...(options.toolchains
 			? [

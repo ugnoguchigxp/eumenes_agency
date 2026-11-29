@@ -52,6 +52,17 @@ export const RESEARCH_RETRY_MS = 10_000;
  * was six hours, so one lost research stopped all research for six hours.
  */
 export const RESEARCH_TTL_MS = 10 * 60_000;
+/**
+ * The same for a research the user asked for: the researcher decides how deep it goes (up to 15 minutes when the user
+ * asked for a thorough look, 2026-11-28), so a requested one counts as running for longer.
+ */
+export const REQUESTED_RESEARCH_TTL_MS = 20 * 60_000;
+/** How long a research counts as running: a requested one longer (`REQUESTED_RESEARCH_TTL_MS`). */
+export function researchTtlMs(ticket: object): number {
+	return "requested" in ticket && ticket.requested === true
+		? REQUESTED_RESEARCH_TTL_MS
+		: RESEARCH_TTL_MS;
+}
 /** When the user asks for quiet in so many words («黙って») but names no length. */
 export const DEFAULT_QUIET_MIN = 60;
 /**
