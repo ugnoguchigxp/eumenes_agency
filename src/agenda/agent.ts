@@ -12,6 +12,7 @@ import {
 	defaultSpeechIntervalSec,
 	IDLE_PLAN_MS,
 	RESEARCH_RETRY_MS,
+	RUNNING_THEME_OVERLAP,
 	researchTtlMs,
 	TOPIC_RECENT_MS,
 	WRITE_AHEAD_MS,
@@ -31,6 +32,7 @@ import {
 	type AskRepeat,
 	type StepOutcome,
 } from "./contracts.ts";
+import { wordsSinceAsked } from "./asked.ts";
 import { check } from "./check.ts";
 import { compose, type SpeakTicket } from "./compose.ts";
 import { speechHeld } from "./marks.ts";
@@ -61,12 +63,13 @@ import {
 	isAssignment,
 	makeItem,
 	nextId,
+	notes,
 	remember,
 	wantPlan,
 	type AgendaDeps,
 	type AgendaState,
 } from "./state.ts";
-import { asksQuestion, linksIn, normalize } from "./text.ts";
+import { asksQuestion, linksIn, normalize, themeOverlap } from "./text.ts";
 
 export type { AgendaDeps } from "./state.ts";
 
@@ -172,7 +175,12 @@ export interface AgendaAgent {
 		 */
 		userRef?: { readonly id: string };
 	}):
-		| { readonly item: AgendaItem; readonly queued: boolean }
+		| {
+				readonly item: AgendaItem;
+				readonly queued: boolean;
+				/** The agent's own research already running on the same words of the user's: it is theirs now. */
+				readonly running?: true;
+		  }
 		| { readonly rejected: string };
 	/** The reply's tool: quiet for speech only or for everything; 0 minutes ends it. */
 	setQuiet(r: { scope: QuietScope; minutes: number | null; at: number }): Quiet;
@@ -933,6 +941,35 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					? r.userRef
 					: [...st.said].reverse().find((s) => s.who === "user");
 			if (!asked) return { rejected: "needs_user_request" };
+			// The user asks for what the agent is already looking into on its own (it rests on the same
+			// words of theirs): no second research. The running one becomes theirs, reported when ready
+			// (user, 2026-11-29: "自発で調べ物と被った依頼なら、既に調査中と解答してください").
+			const running = st.researching?.ticket;
+			if (
+				requested &&
+				r.delegatedTo === undefined &&
+				running?.kind === "research" &&
+				!running.requested
+			) {
+				const words = new Set(wordsSinceAsked(st.said, notes(st), asked.id));
+				const at = st.items.findIndex((i) => i.id === running.itemId);
+				if (
+					at >= 0 &&
+					running.refs.some((x) => words.has(x)) &&
+					themeOverlap(running.text, text) >= RUNNING_THEME_OVERLAP
+				) {
+					const ticket = { ...running, requested: true };
+					st.researching = { ...st.researching!, ticket };
+					st.issued.set(ticket.id, ticket);
+					const item = {
+						...st.items[at]!,
+						requested: true,
+						reason: "利用者に頼まれた",
+					};
+					st.items[at] = item;
+					return { item, queued: false, running: true };
+				}
+			}
 			const same = normalize(text);
 			// An assignment is the same one only for the same assignee; research and assignments
 			// are not each other's duplicates.

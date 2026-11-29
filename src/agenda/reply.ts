@@ -223,6 +223,12 @@ export function createAgendaReplyTools(input: {
 					requested: args["askedByUser"] !== false,
 				});
 				if ("rejected" in r) return { content: `refused: ${r.rejected}` };
+				// The same words are being looked into already: nothing new starts.
+				if (r.running)
+					return {
+						content:
+							"running: 同じ件をもう調べている（まもなく結果が出て、できたら自分から知らせる）",
+					};
 				input.events?.onResearch?.({ text: r.item.text, queued: r.queued });
 				const told = r.item.requested
 					? "できたら自分から知らせる"

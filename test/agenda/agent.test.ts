@@ -168,8 +168,11 @@ describe("agenda agent", () => {
 		const first = await agent.step(0, idle, sig());
 		const r1 = first.tickets.filter((t) => t.kind === "research");
 		expect(r1.map((t) => t.kind === "research" && t.text)).toEqual(["A"]);
+		agent.observe({ id: "r1", who: "reply", text: "いいですね。", at: 500 });
+		agent.observe({ id: "u2", who: "user", text: "Cを調べて", at: 900 });
 		const asked = agent.requestResearch({ text: "頼まれたC", at: 1_000 });
 		expect("item" in asked && asked.queued).toBe(true);
+		expect("item" in asked && asked.running).toBeUndefined();
 		const busy = await agent.step(2_000, idle, sig());
 		expect(busy.tickets.filter((t) => t.kind === "research")).toEqual([]);
 		agent.researchReturned({
@@ -183,6 +186,95 @@ describe("agenda agent", () => {
 			text: "頼まれたC",
 			requested: true,
 		});
+	});
+
+	test("live 2026-11-29: asked for what its own research is already on, nothing new starts and the running one is theirs", async () => {
+		const m = scripted({
+			plan: (d, n) =>
+				n === 1
+					? plan(
+							add("research", "署名の章と執行", [
+								(d["conversation"] as { id: string }[])[0]!.id,
+							]),
+						)
+					: plan(),
+		});
+		const agent = make({ llm: m.llm });
+		agent.observe({ id: "u1", who: "user", text: "もっと詳しく調べて", at: 0 });
+		agent.observe({
+			id: "r1",
+			who: "reply",
+			text: "基準日はいつにしますか？",
+			at: 100,
+		});
+		const out = await agent.step(200, idle, sig());
+		const own = out.tickets.find((t) => t.kind === "research")!;
+		expect(own).toMatchObject({ requested: false });
+		agent.observe({ id: "u2", who: "user", text: "最新でいい", at: 300 });
+		// Another wish after the answer, on other words: not the running one.
+		agent.observe({ id: "u3", who: "user", text: "あと明日の天気も", at: 350 });
+		const other = agent.requestResearch({ text: "明日の東京の天気", at: 360 });
+		expect(other).toMatchObject({ queued: true });
+		expect("item" in other && other.running).toBeUndefined();
+		const asked = agent.requestResearch({
+			text: "署名の章と執行の詳細",
+			at: 400,
+		});
+		expect(asked).toMatchObject({ running: true, queued: false });
+		expect("item" in asked && asked.item).toMatchObject({
+			id: own.itemId,
+			requested: true,
+		});
+		expect(
+			agent.view().items.filter((i) => i.kind === "research"),
+		).toHaveLength(2);
+		expect(agent.view().researching).toMatchObject({
+			id: own.itemId,
+			requested: true,
+		});
+		// Its result is told as what they asked for, once.
+		agent.researchReturned({
+			ticketId: own.id,
+			at: 120_000,
+			status: "succeeded",
+			note: {
+				id: "n1",
+				title: "章と執行",
+				summary: "要約",
+				at: 120_000,
+				refs: ["u1"],
+			},
+		});
+		const told = agent.view().items.filter((i) => i.kind === "talk");
+		expect(told.map((i) => i.text)).toEqual([
+			"頼まれた調べもの「章と執行」ができた",
+		]);
+	});
+
+	test("words already answered are not what a new request rests on: other words of the user's start a new research", async () => {
+		const m = scripted({
+			plan: (d, n) =>
+				n === 1
+					? plan(
+							add("research", "ラーメン", [
+								(d["conversation"] as { id: string }[])[0]!.id,
+							]),
+						)
+					: plan(),
+		});
+		const agent = make({ llm: m.llm });
+		agent.observe({ id: "u1", who: "user", text: "辛いラーメンが好き", at: 0 });
+		agent.observe({ id: "r1", who: "reply", text: "いいですね。", at: 100 });
+		await agent.step(200, idle, sig());
+		agent.observe({
+			id: "u2",
+			who: "user",
+			text: "明日の天気を調べて",
+			at: 300,
+		});
+		const asked = agent.requestResearch({ text: "明日の天気", at: 400 });
+		expect(asked).toMatchObject({ queued: true });
+		expect("item" in asked && asked.running).toBeUndefined();
 	});
 
 	test("CLI 2026-11-10: what the user asked for is not dropped by the plan before the user speaks again", async () => {
@@ -204,6 +296,13 @@ describe("agenda agent", () => {
 		const agent = make({ llm: m.llm });
 		agent.observe({ id: "u1", who: "user", text: "ゴジラ-0.0を見たい", at: 0 });
 		await agent.step(0, idle, sig());
+		agent.observe({ id: "r1", who: "reply", text: "いいですね。", at: 500 });
+		agent.observe({
+			id: "u1b",
+			who: "user",
+			text: "見どころも調べて",
+			at: 900,
+		});
 		const r = agent.requestResearch({ text: "-0.0の見どころ", at: 1_000 });
 		if (!("item" in r)) throw new Error("refused");
 		asked = r.item.id;

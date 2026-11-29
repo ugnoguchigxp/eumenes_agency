@@ -491,6 +491,13 @@ export type AskCheckOutput = z.infer<typeof askCheckSchema>;
  */
 export const SAME_THEME_OVERLAP = 0.6;
 /**
+ * A request on the same words of the user's as the agent's own research running is that research
+ * only when its theme shares this much with it too: words that ran on (an answer to a question of
+ * the agent's, then another wish) do not make another wish the same one. The live case of
+ * 2026-11-29 shared 0.47; unrelated themes share next to nothing.
+ */
+export const RUNNING_THEME_OVERLAP = 0.3;
+/**
  * Notes this new are compared with a new research in code; an older one may be out of date
  * (tomorrow's weather, this week's news, another day's showings), and whether it still answers is
  * for the check to read (review 2026-11-10 evening 3.4).

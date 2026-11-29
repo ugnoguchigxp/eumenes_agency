@@ -1,4 +1,5 @@
 export * from "./contracts.ts";
+export { wordsSinceAsked } from "./asked.ts";
 export {
 	decideGoalStep,
 	goalStepSchema,
