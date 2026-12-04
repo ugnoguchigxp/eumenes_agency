@@ -619,6 +619,21 @@ test("in a conversation not on screen only a promised report is said, and nothin
 	expect(m.kinds).not.toContain("plan");
 });
 
+test("off screen a due plan does not make a step due: the step would plan nothing", async () => {
+	const { agent } = setup();
+	assign(agent, "夕焼けの海の絵を描く");
+	const offScreen = () => ({ busy: false, promisedOnly: true });
+	// The assignment is handed over; what remains is the plan on the user's words.
+	research((await agent.step(0, offScreen, sig())).tickets);
+	agent.infoChanged(1_000);
+	expect(agent.nextAt(1_000)).toBe(1_000);
+	const next = agent.nextAt(1_000, offScreen());
+	expect(next === null || next > 1_000).toBe(true);
+	const out = await agent.step(1_000, offScreen, sig());
+	expect(out.plan).toBeNull();
+	expect(agent.nextAt(1_000, offScreen())).toBe(next);
+});
+
 test("the planner sees the assignments still running, so it does not talk of them as done", async () => {
 	const prompts: string[] = [];
 	const llm: LlmPort = {

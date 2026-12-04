@@ -121,8 +121,12 @@ export interface AgendaAgent {
 		host: () => StepHost,
 		signal: AbortSignal,
 	): Promise<StepOutcome>;
-	/** When `step` has something to do next (null: only new information or the host can wake it). */
-	nextAt(now: number): number | null;
+	/**
+	 * When `step` has something to do next (null: only new information or the host can wake it).
+	 * With the view the next step will get, only what that step may do counts: off screen
+	 * (`promisedOnly`) no plan, and only promised lines.
+	 */
+	nextAt(now: number, host?: StepHost): number | null;
 	/** The host's answer to a research ticket: accepted, or refused (busy researcher). */
 	researchStarted(ticketId: string, accepted: boolean, at: number): void;
 	/**
@@ -683,8 +687,9 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			};
 		},
 
-		nextAt(now) {
+		nextAt(now, host) {
 			if (st.stopped) return null;
+			const promisedOnly = host?.promisedOnly === true;
 			// An assignment waits for nothing but its retry time (not for a quiet, not for the researcher).
 			const assignedAt = st.items
 				.filter((i) => isAssignment(i) && i.status === "open")
@@ -693,12 +698,16 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			const times: number[] = [...assignedAt];
 			if (st.quiet.speechUntil !== null && st.quiet.speechUntil > now)
 				times.push(st.quiet.speechUntil);
-			if (st.planDue) times.push(Math.max(now, st.planRetryAt ?? now));
-			// Nothing that may be said (topics from elsewhere wait while the talk goes on): dig now.
-			if (canDig(st, now)) times.push(now);
-			times.push(
-				Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) + IDLE_PLAN_MS,
-			);
+			// Off screen nothing is planned: a plan that is due waits for the screen.
+			if (!promisedOnly) {
+				if (st.planDue) times.push(Math.max(now, st.planRetryAt ?? now));
+				// Nothing that may be said (topics from elsewhere wait while the talk goes on): dig now.
+				if (canDig(st, now)) times.push(now);
+				times.push(
+					Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) +
+						IDLE_PLAN_MS,
+				);
+			}
 			if (st.researching === null) {
 				for (const i of st.items)
 					if (i.status === "open" && i.kind === "research" && !isAssignment(i))
@@ -722,13 +731,15 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				: undefined;
 			const readyAt = readyItem ? speechOpenAt(st, now, readyItem) : null;
 			if (st.ready) {
-				if (readyAt !== null) times.push(readyAt);
+				if (readyAt !== null && (!promisedOnly || promisedLine(readyItem!)))
+					times.push(readyAt);
 			} else
 				for (const i of st.items) {
 					const open = speechOpenAt(st, now, i);
 					if (
 						open !== null &&
 						i.status === "open" &&
+						(!promisedOnly || promisedLine(i)) &&
 						(i.kind === "talk" ||
 							(i.kind === "ask" && !askBlocked(st) && !topicGone(st, i, now)))
 					)
