@@ -17,6 +17,7 @@ import {
 	type UsageMeter,
 } from "./claude.ts";
 import { settleOpenAI } from "./openai.ts";
+import { reserveProviderCall } from "./providers.ts";
 
 /** The host CLI's output budget for one memory call; the role's thinking headroom comes on top. */
 const memoryTokens = 4096;
@@ -29,21 +30,32 @@ export function claudeMemoryModel(input: {
 	const client =
 		input.client ?? createClaudeClient({ maxRetries: 1, timeout: 120_000 });
 	return async (prompt, schema, task) => {
-		const r = await client.messages.create({
-			model: input.role.model,
-			max_tokens: memoryTokens + input.role.thinkingHeadroom,
-			system:
-				task === "decide"
-					? hostPlanningInstructions
-					: hostGroundingInstructions,
-			messages: [{ role: "user", content: prompt }],
-			output_config: {
-				effort: input.role.effort,
-				// The SDK moves constraints the API does not take (maxItems, minimum...) to a check.
-				format: jsonSchemaOutputFormat(schema as { type: "object" }),
+		const maxTokens = memoryTokens + input.role.thinkingHeadroom;
+		const account = reserveProviderCall(
+			input.role,
+			input.meter,
+			maxTokens,
+			"disabled",
+		);
+		const r = await client.messages.create(
+			{
+				model: input.role.model,
+				service_tier: "standard_only",
+				max_tokens: maxTokens,
+				system:
+					task === "decide"
+						? hostPlanningInstructions
+						: hostGroundingInstructions,
+				messages: [{ role: "user", content: prompt }],
+				output_config: {
+					effort: input.role.effort,
+					// The SDK moves constraints the API does not take (maxItems, minimum...) to a check.
+					format: jsonSchemaOutputFormat(schema as { type: "object" }),
+				},
 			},
-		});
-		input.meter.record(r.model, r.usage);
+			input.meter.reserve ? { maxRetries: 0 } : undefined,
+		);
+		account.claude.record(r.model, r.usage);
 		if (r.stop_reason === "max_tokens")
 			throw new Error("memory model output reached the token limit");
 		return {
@@ -76,29 +88,37 @@ export function openaiMemoryModel(input: {
 			maxRetries: 4,
 			timeout: 120_000,
 		});
-	const record = input.meter.recordProvider?.bind(input.meter);
-	if (!record) throw new Error("OpenAI requires normalized usage accounting");
 	return async (prompt, schema, task) => {
-		const r = await client.responses.create({
-			model: input.role.model,
-			instructions:
-				task === "decide"
-					? hostPlanningInstructions
-					: hostGroundingInstructions,
-			input: prompt,
-			store: false,
-			reasoning: { effort: input.role.effort },
-			max_output_tokens: memoryTokens + input.role.thinkingHeadroom,
-			text: {
-				format: {
-					type: "json_schema",
-					name: "memory_result",
-					schema: schema as Record<string, unknown>,
-					strict: true,
+		const maxTokens = memoryTokens + input.role.thinkingHeadroom;
+		const { record } = reserveProviderCall(
+			{ ...input.role, provider: "openai" },
+			input.meter,
+			maxTokens,
+		);
+		const r = await client.responses.create(
+			{
+				model: input.role.model,
+				instructions:
+					task === "decide"
+						? hostPlanningInstructions
+						: hostGroundingInstructions,
+				input: prompt,
+				store: false,
+				service_tier: "default",
+				reasoning: { effort: input.role.effort },
+				max_output_tokens: maxTokens,
+				text: {
+					format: {
+						type: "json_schema",
+						name: "memory_result",
+						schema: schema as Record<string, unknown>,
+						strict: true,
+					},
 				},
 			},
-		});
-		const raw = settleOpenAI(r, input.role.model, (u) => record(u));
+			input.meter.reserve ? { maxRetries: 0 } : undefined,
+		);
+		const raw = settleOpenAI(r, input.role.model, record);
 		return {
 			raw,
 			threadId: null,

@@ -36,6 +36,8 @@ bun run eval:always-on:api <run-name> [scenario...]  # Haikuで7つのシナリ�
 
 目標の保存には隣接する `eumenes` チェックアウトの Goals を使用します。別の場所にある場合は `EUMENES_ROOT` を指定してください。通し確認では `zsh -l scripts/api-entry.zsh eval/agenda/cli-goals.ts <新しい実行名>` が一時データを使って通常の CLI を操作し、会話ログ・設計書・結果を `data/agenda/runs/<実行名>` に保存します。 [目標の検証計画](spec/user-goals-verification-plan-2026-11-21.md)
 
+目標ホストは、会話のスコープごとに未完了項目を読み書きします。旧版の共通ファイルの帰属が分かる単一スコープのホストは、`openGoalHost` に `legacyAgendaScopeKey` を渡すと、そのスコープで同じファイルを使えます。標準CLIでは `personal` を指定しています。
+
 0.1.12 は、離席中の目標進行に使う `decideGoalStep` と、許可・試行・観測・完了を保存する進行台帳を提供します。Eumenes 本家では会話と独立した背景キューから呼び、開発監督・Claude Code・Web メモの実行先に接続します。上記の standalone CLI は引き続きモック用の経路です。実物による検証と本家での受入状況は、[次の一手の判断契約](spec/goal-decision-contract-2026-11-23.md)と[本家の実装・検証記録](../eumenes/spec/verification/goal-autonomy-2026-11-23/README.md)を参照してください。
 
 `bun run pack` が作る tarball は `eumenes-agency/agenda/runtime` から目標ホスト、Memory 接続、ノート、Codex の設計と Web 検索、Claude Code モックを提供します。利用側は Bun で `openAgendaGoals` に Eumenes チェックアウトの `eumenesRoot`、モデルと報告の接続先を渡します。Memory の依存は `eumenes-memory@0.0.4` と `eumenes-memory-host@0.1.0` です。Codex を使う場合は `@openai/codex-sdk@0.160.0` と Codex CLI を利用します。既存のコアは `eumenes-agency` と `eumenes-agency/agenda` から利用できます。
@@ -101,6 +103,10 @@ export AGENCY_SETTINGS="$PWD/config/api-haiku.json"
 
 この例の9 USDは、新規の検証で10 USD以内に収める余裕を持った設定です。Lunaへ切り替える場合は`AGENCY_SETTINGS`だけを`config/api-luna.json`へ変え、台帳を共有します。使用量が分からない通信失敗は予約を残すため、残額を使い切る前に停止する場合があります。
 
+標準のAgenda CLIは費用上限なしで起動し、直接APIのトークン費用を `--data-dir` の `usage.jsonl` に記録します。上限を使う場合は `AGENCY_API_LIMIT_USD` または設定ファイルの `spend.limitUsd` に金額を指定すると、同じディレクトリの `api-usage.jsonl` で予約・精算します。`AGENCY_API_LEDGER` を指定すると、上記の共有台帳を使います。起動時に上限の設定と記録先を表示し、`/agenda` で費用を確認できます。Codex SDK と Web 検索サービスの利用料は別計上です。
+
+`/stop` は自動計画・調査・目標の進行に中断を伝えます。中断したCLIの調査は `/resume` で再開できます。入力した発言への応答は引き続き利用できます。
+
 今回完了した検証は`data/api-validation/improvement-20261105/usage.jsonl`と**10 USD**の上限を使いました。当初の9 USDから、利用者の許可範囲内で監査付き変更を行い、保留・補正込みの累計上限は9.16 USDでした。台帳・不確定な呼び出し・過去のキャッシュ書き込み費用の最大補正は保持しています。上限の環境変数を変えるだけではpolicyは変更できず、既存台帳の削除・作り直しで予算を増やしません。
 
 ```sh
@@ -133,6 +139,8 @@ bun run eval score --name my-haiku-run
 モデル向けの`delivered`には採用済み通常応答と自発発話が入り、`outboundWaitMs`は背景処理自身の送出間隔の残りを示します。実際の制限はruntimeでも検査します。通常応答の記録は、音声の再生済みを保証するものではありません。
 
 ホストは単一writerで状態と処理位置を確定し、外部実行前に保存します。復元時には実行台帳・配信記録を照合してください。共有予算器はruntimeの設定と同じか、より厳しい上限にします。直接APIと実行権限は別であり、モデルの提案だけで要承認ツールを実行しません。
+
+Agendaの保存形式は0.1.19と互換です。離席復帰の要約を既存の発話項目の本文に保存し、旧版はその項目を通常の発話として読み戻します。初期の0.1.20開発版が `away` として保存した要約も読み込め、次回保存で互換形式になります。
 
 忘却・退避・復元の契約と検証用保存例は[忘却と圧縮](docs/memory-lifecycle.md)、ホストの指示やデータの分離は[SystemContext接続仕様](spec/host-system-context.md)を参照してください。Memory公開APIの仮想接続を、本番ホスト・Worldまでの接続済みという意味では使いません。
 

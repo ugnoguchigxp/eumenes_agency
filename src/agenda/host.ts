@@ -249,7 +249,7 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 
 	/** One step now (or right after the one running), then the timer for the next. */
 	const kick = async (): Promise<void> => {
-		if (closed) return;
+		if (closed || stopped) return;
 		if (stepping) {
 			again = true;
 			return;
@@ -265,7 +265,7 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 					inFlight.signal,
 				);
 				inFlight = null;
-				if (closed) return;
+				if (closed || stopped) return;
 				emit({ type: "step", outcome: out });
 				for (const t of out.tickets) handle(t);
 				const extra = deps.background;
@@ -278,12 +278,13 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 						background = null;
 					}
 				}
-			} while (again && !closed);
+			} while (again && !closed && !stopped);
 		} catch (e) {
 			// A step that keeps failing is not retried at once, over and over.
 			backoffUntil = now() + STEP_RETRY_MS;
 			emit({ type: "error", where: "step", message: message(e) });
 		} finally {
+			inFlight = null;
 			stepping = false;
 			arm();
 		}
@@ -528,11 +529,12 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 			await replies;
 			await writing;
 		},
-		/** The host's stop: nothing at all until resumed. */
+		/** Pause automatic steps and host background work until resumed. */
 		stop(): void {
 			stopped = true;
-			background?.abort();
 			agent.setStopped(true);
+			inFlight?.abort();
+			background?.abort();
 			if (timer !== null) clearTimer(timer);
 			timer = null;
 		},
@@ -543,6 +545,7 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 		},
 		close(): void {
 			closed = true;
+			inFlight?.abort();
 			background?.abort();
 			if (timer !== null) clearTimer(timer);
 			if (typing !== null) clearTimer(typing);

@@ -17,10 +17,10 @@ import type { LlmPort, ReplyPort } from "../src/index.ts";
 import { factoringFetch } from "./schema.ts";
 import { LlmOutputError } from "../src/index.ts";
 
-function accounting(
-	role: ClaudeRole,
+export function reserveProviderCall(
+	role: Pick<ClaudeRole, "provider" | "model">,
 	meter: UsageMeter,
-	maxOutput: number,
+	maxOutputTokens: number,
 	cacheWrites?: import("./usage.ts").CacheWritePolicy,
 ) {
 	meter.assertWithinLimit();
@@ -30,7 +30,7 @@ function accounting(
 	const reservation = meter.reserve?.(
 		provider,
 		role.model,
-		Math.min(16000, maxOutput + role.thinkingHeadroom),
+		maxOutputTokens,
 		cacheWrites,
 	);
 	return {
@@ -76,10 +76,10 @@ export function createProviderLlm(
 			signal.throwIfAborted();
 			// createClaudeLlm sends only strings/schema, without top-level or block cache_control.
 			// Anthropic Messages caching is opt-in; keep the full-context/output bound and margin.
-			const a = accounting(
+			const a = reserveProviderCall(
 				role,
 				meter,
-				req.maxOutputTokens,
+				Math.min(16000, req.maxOutputTokens + role.thinkingHeadroom),
 				provider === "anthropic" ? "disabled" : undefined,
 			);
 			if (provider === "openai")
@@ -101,7 +101,7 @@ export function createProviderReply(
 	meter: UsageMeter,
 	client?: Anthropic | OpenAI,
 ): ReplyPort {
-	let active: ReturnType<typeof accounting> | null = null;
+	let active: ReturnType<typeof reserveProviderCall> | null = null;
 	const provider = role.provider ?? "anthropic";
 	const port =
 		provider === "openai"
@@ -124,7 +124,11 @@ export function createProviderReply(
 		async complete(req, onDelta, signal) {
 			signal.throwIfAborted();
 			if (active) throw new Error("concurrent use of a reply port");
-			active = accounting(role, meter, 1200);
+			active = reserveProviderCall(
+				role,
+				meter,
+				Math.min(16000, 1200 + role.thinkingHeadroom),
+			);
 			try {
 				return await port.complete(req, onDelta, signal);
 			} finally {

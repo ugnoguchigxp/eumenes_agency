@@ -528,6 +528,105 @@ for (const disposition of ["pending", "answered", "resolved"] as const)
 	);
 
 integration(
+	"a reworded question keeps its blocker across restart and answer",
+	async () => {
+		const f = await fixture();
+		let db = f.open();
+		let goals = createGoalStore(db, f.service, scopes);
+		try {
+			const key = await db.write((tx) => register(tx, goals));
+			const ask = (
+				missing: string,
+				question: string,
+				kind: "workspace" | "source",
+			) =>
+				db.write((tx) => {
+					const row = goals.progressInTransaction(tx, access, key)!;
+					const contextId = "question:" + row.progressVersion;
+					return goals.applyDecisionInTransaction(
+						tx,
+						access,
+						row,
+						{
+							kind: "ask",
+							contextId,
+							progressVersion: row.progressVersion,
+							criterionIds: ["root"],
+							reason: "対象が必要",
+							blocker: { kind, targetRef: "root" },
+							missing,
+							question,
+							review: null,
+						},
+						{ nowMs: 20, contextId, current: guard },
+					);
+				});
+			const resume = () =>
+				db.write((tx) => {
+					const row = goals.progressInTransaction(tx, access, key)!;
+					return goals.transitionProgressInTransaction(
+						tx,
+						access,
+						key,
+						row.progressVersion,
+						({ state }) => ({ phase: "ready", state }),
+					);
+				});
+			const first = await ask(
+				"作業先のリポジトリ",
+				"どこで作業しますか？",
+				"workspace",
+			);
+			expect(first.status).toBe("applied");
+			if (first.status !== "applied") throw new Error("fixture_goal_question");
+
+			await db.close();
+			db = f.open();
+			goals = createGoalStore(db, f.service, scopes);
+			await resume();
+			const repeated = await ask(
+				"変更対象のリポジトリ",
+				"対象のリポジトリはどれですか？",
+				"workspace",
+			);
+			expect(repeated).toMatchObject({
+				status: "applied",
+				resultRef: first.resultRef,
+				progress: { state: { questions: first.progress.state.questions } },
+			});
+			expect(
+				await db.write((tx) =>
+					goals.answerGoalQuestionInTransaction(
+						tx,
+						access,
+						key,
+						first.resultRef,
+						"answer",
+						20,
+					),
+				),
+			).toMatchObject({ status: "applied" });
+			expect(
+				await ask("作業する場所", "対象の場所を教えてください。", "workspace"),
+			).toEqual({ status: "forbidden" });
+			const distinct = await ask(
+				"入力資料",
+				"どの資料を使いますか？",
+				"source",
+			);
+			expect(distinct).toMatchObject({ status: "applied" });
+			if (distinct.status !== "applied")
+				throw new Error("fixture_goal_question");
+			expect(distinct.resultRef).not.toBe(first.resultRef);
+			expect(distinct.progress.state.questions).toHaveLength(2);
+		} finally {
+			await db.close();
+			f.close();
+		}
+	},
+);
+
+integration(
 	"old rows keep their mock owner and real progress uses the Goals ledger scope",
 	async () => {
 		const f = await fixture();

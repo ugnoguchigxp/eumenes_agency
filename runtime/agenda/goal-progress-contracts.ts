@@ -1,4 +1,8 @@
-import type { GoalStep, GoalStepContext } from "../../src/agenda/index.ts";
+import type {
+	GoalQuestionBlocker,
+	GoalStep,
+	GoalStepContext,
+} from "../../src/agenda/index.ts";
 import type { GoalDesignRef } from "./goal-design.ts";
 
 export type GoalMode = "mock" | "goal";
@@ -48,6 +52,7 @@ export interface GoalQuestion {
 	readonly criterionIds: readonly string[];
 	readonly missing: string;
 	readonly question: string;
+	readonly blocker?: GoalQuestionBlocker;
 	readonly inputSources?: readonly string[];
 	readonly configurationAtCreation?: string;
 	readonly evaluatedConfiguration?: string;
@@ -71,11 +76,33 @@ export function goalOwnerQuestionCriteria(
 	questions: readonly GoalQuestion[],
 	criteria: readonly GoalCriterion[],
 ) {
-	const blocked = questions.flatMap((question) =>
-		question.owner?.released && !question.delivered
-			? question.criterionIds
-			: [],
+	return questionCriteria(
+		questions.filter(
+			(question) => question.owner?.released && !question.delivered,
+		),
+		criteria,
 	);
+}
+
+export function goalBlockedQuestionCriteria(
+	questions: readonly GoalQuestion[],
+	criteria: readonly GoalCriterion[],
+) {
+	return questionCriteria(
+		questions.filter((question) =>
+			question.owner
+				? question.owner.released && !question.delivered
+				: question.blocker && !question.answeredBy && !question.resolution,
+		),
+		criteria,
+	);
+}
+
+function questionCriteria(
+	questions: readonly GoalQuestion[],
+	criteria: readonly GoalCriterion[],
+) {
+	const blocked = questions.flatMap(({ criterionIds }) => criterionIds);
 	return new Set(
 		criteria.flatMap(({ id }) =>
 			blocked.some(

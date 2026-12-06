@@ -104,11 +104,27 @@ export function createAgendaSession(deps: AgendaSessionDeps) {
 		}
 	};
 
+	const cancelResearch = () => {
+		const ticketId = deps.research.cancel();
+		if (ticketId !== null)
+			deps.agent.researchReturned({
+				ticketId,
+				at: now(),
+				status: "cancelled",
+				note: null,
+			});
+	};
+
 	return {
 		...host,
+		stop(): void {
+			host.stop();
+			cancelResearch();
+		},
 		close(): void {
 			closed = true;
 			host.close();
+			cancelResearch();
 		},
 	};
 }

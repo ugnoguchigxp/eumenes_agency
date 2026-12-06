@@ -135,6 +135,10 @@ async function main() {
 	const { condition, selectWhenEmpty } = resolveCondition(args.condition);
 	const settings = loadSettings();
 	const meter = openSpendMeter(settings);
+	const limitLabel =
+		settings.spend.limitUsd === null
+			? "上限なし"
+			: `$${settings.spend.limitUsd}`;
 	const llm = createProviderLlm(settings.llm.background, meter);
 	const chat = createProviderReply(settings.llm.main, meter);
 	const toolPort = createMockToolPort({ now: Date.now });
@@ -245,11 +249,7 @@ async function main() {
 	};
 	const say = (text: string) => out(`\n${text}`);
 	const printSpend = () =>
-		out(
-			dim(
-				`  spend $${meter.spentUsd().toFixed(4)} / $${settings.spend.limitUsd}`,
-			),
-		);
+		out(dim(`  spend $${meter.spentUsd().toFixed(4)} / ${limitLabel}`));
 	const abortBackground = () => {
 		background?.abort();
 		background = null;
@@ -684,11 +684,7 @@ async function main() {
 	}
 	shutdown();
 	rl.close();
-	console.log(
-		dim(
-			`  spend $${meter.spentUsd().toFixed(4)} / $${settings.spend.limitUsd}`,
-		),
-	);
+	console.log(dim(`  spend $${meter.spentUsd().toFixed(4)} / ${limitLabel}`));
 }
 
 await main();

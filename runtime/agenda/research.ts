@@ -1,4 +1,5 @@
 import type { NoteRef } from "../../src/agenda/index.ts";
+import { untilAborted } from "../../src/application/abort.ts";
 import type { MockDocStore } from "./docs.ts";
 import type { NoteWriter, WrittenNote } from "./web-research.ts";
 
@@ -7,6 +8,8 @@ interface Job {
 	readonly refs: readonly string[];
 	readonly returnAt: number;
 	readonly result: Promise<WrittenNote | { failed: string }>;
+	readonly cancel: AbortController;
+	collecting: boolean;
 }
 
 export function createAgendaResearch(input: {
@@ -31,8 +34,12 @@ export function createAgendaResearch(input: {
 			at: number,
 		): boolean {
 			if (job !== null) return false;
+			const cancel = new AbortController();
 			const result = Promise.resolve()
-				.then(() => input.writer(ticket.text, ticket.delegatedTo))
+				.then(() => {
+					cancel.signal.throwIfAborted();
+					return input.writer(ticket.text, ticket.delegatedTo, cancel.signal);
+				})
 				.then((n) => (input.tamper ? input.tamper(n) : n))
 				.catch((e: unknown) => ({
 					failed: e instanceof Error ? e.message : String(e),
@@ -42,8 +49,17 @@ export function createAgendaResearch(input: {
 				refs: [...ticket.refs],
 				returnAt: at + input.delayMs,
 				result,
+				cancel,
+				collecting: false,
 			};
 			return true;
+		},
+		cancel(): string | null {
+			if (job === null) return null;
+			const cancelled = job;
+			job = null;
+			cancelled.cancel.abort();
+			return cancelled.ticketId;
 		},
 		nextAt: () => job?.returnAt ?? null,
 		/** The finished research, saved as a note, when it is due. */
@@ -54,10 +70,17 @@ export function createAgendaResearch(input: {
 			note: NoteRef | null;
 			error: string | null;
 		} | null> {
-			if (job === null || job.returnAt > now) return null;
+			if (job === null || job.collecting || job.returnAt > now) return null;
 			const j = job;
+			j.collecting = true;
+			const r = await untilAborted(j.result, j.cancel.signal).catch(
+				(error: unknown) => {
+					if (!j.cancel.signal.aborted) throw error;
+					return null;
+				},
+			);
+			if (job !== j || r === null) return null;
 			job = null;
-			const r = await j.result;
 			if ("failed" in r)
 				return {
 					ticketId: j.ticketId,

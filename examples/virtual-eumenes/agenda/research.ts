@@ -48,7 +48,11 @@ const noteSchema = z.strictObject({
 
 /** Mock checks: the background model plays the researcher, with no access to real data. */
 export function llmWriter(llm: LlmPort): NoteWriter {
-	return async (request) => {
+	return async (
+		request,
+		_delegatedTo,
+		signal = new AbortController().signal,
+	) => {
 		const r = await llm.complete(
 			{
 				purpose: "think",
@@ -62,7 +66,7 @@ export function llmWriter(llm: LlmPort): NoteWriter {
 				schema: noteSchema,
 				maxOutputTokens: 1500,
 			},
-			new AbortController().signal,
+			signal,
 		);
 		return r.value;
 	};

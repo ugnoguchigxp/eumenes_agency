@@ -2,10 +2,17 @@ import { expect, test } from "bun:test";
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { mkdtempSync, appendFileSync } from "node:fs";
+import { mkdtempSync, appendFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProviderLlm, createProviderReply } from "../providers.ts";
+import { claudeMemoryModel, openaiMemoryModel } from "../agenda-memory.ts";
+import { openaiWebNoteWriter, webNoteWriter } from "../agenda-research.ts";
+import {
+	loadSettings,
+	openAgendaBudget,
+	type ExperimentSettings,
+} from "../settings.ts";
 import {
 	openApiMeter,
 	usageUsd,
@@ -66,6 +73,184 @@ const message = (text: string) => ({
 	role: "assistant",
 	status: "completed",
 	content: [{ type: "output_text", text, annotations: [] }],
+});
+
+const agendaSettings: ExperimentSettings = {
+	llm: { main: role, background: role },
+	spend: { limitUsd: 1, pricing: {} },
+};
+const agendaSettingsPath = join(
+	import.meta.dir,
+	"../../config/agenda-luna.json",
+);
+const claudeRole = {
+	...role,
+	provider: "anthropic" as const,
+	model: "claude-haiku-5-5",
+};
+
+test("Agenda denies provider calls before transport when a shared reservation leaves too little budget", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agenda-budget-shared-"));
+	try {
+		const path = join(dir, "shared.jsonl");
+		const shared = openApiMeter(path, 1);
+		shared.reserve("openai", role.model, 100);
+		const { meter, limitUsd } = openAgendaBudget(
+			loadSettings(agendaSettingsPath),
+			dir,
+			{
+				AGENCY_API_LEDGER: path,
+				AGENCY_API_LIMIT_USD: "1",
+			},
+		);
+		const { client, requests } = fixture([]);
+		let claudeRequests = 0;
+		const claude = new Anthropic({
+			apiKey: "fixture-key",
+			fetch: async () => {
+				claudeRequests++;
+				throw new Error("unexpected transport request");
+			},
+		});
+		const now = signal();
+		const guards = [
+			() =>
+				createProviderLlm(role, meter, client).complete(
+					{
+						purpose: "think",
+						system: "plan",
+						prompt: "data",
+						schema: z.object({}),
+						maxOutputTokens: 100,
+					},
+					now,
+				),
+			() =>
+				runRespond({
+					messages: [
+						{ role: "system", content: "Answer the user." },
+						{ role: "user", content: "test" },
+					],
+					chat: createProviderReply(role, meter, client),
+					tools: {
+						tools: [],
+						call: () => Promise.reject(new Error("unexpected tool call")),
+					},
+					emotion: false,
+					signal: now,
+					onDelta: () => {},
+				}),
+			() => openaiMemoryModel({ role, meter, client })("data", {}, "decide"),
+			() =>
+				claudeMemoryModel({ role: claudeRole, meter, client: claude })(
+					"data",
+					{},
+					"decide",
+				),
+			() =>
+				openaiWebNoteWriter({
+					role,
+					meter,
+					client,
+					today: () => "today",
+				}).writer("request"),
+			() =>
+				webNoteWriter({
+					role: claudeRole,
+					meter,
+					client: claude,
+					today: () => "today",
+				}).writer("request"),
+		];
+		for (const call of guards)
+			await expect(call()).rejects.toThrow("spend_limit");
+		expect(limitUsd).toBe(1);
+		expect(requests).toHaveLength(0);
+		expect(claudeRequests).toBe(0);
+		expect(shared.summary()).toMatchObject({ calls: 1, uncertain: 1 });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Agenda settles memory and search calls with an explicitly configured local cap", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agenda-budget-local-"));
+	try {
+		const { meter, path } = openAgendaBudget(
+			loadSettings(agendaSettingsPath),
+			dir,
+			{
+				AGENCY_API_LIMIT_USD: "1",
+			},
+		);
+		const { client, requests } = fixture([
+			{ output: [message("{}")] },
+			{ output: [message("題: メモ\n要約: 調査結果\n---\n本文")] },
+		]);
+		const memory = openaiMemoryModel({ role, meter, client });
+		const web = openaiWebNoteWriter({
+			role,
+			meter,
+			client,
+			today: () => "today",
+		});
+		expect(await memory("data", {}, "decide")).toMatchObject({ raw: "{}" });
+		expect(await web.writer("request")).toMatchObject({ title: "メモ" });
+		expect(path).toBe(join(dir, "api-usage.jsonl"));
+		expect(requests).toHaveLength(2);
+		const reopened = openAgendaBudget(agendaSettings, dir, {});
+		if (reopened.limitUsd === null)
+			throw new Error("expected a configured limit");
+		expect(reopened.meter.summary()).toMatchObject({
+			limitUsd: 1,
+			calls: 2,
+			uncertain: 0,
+			reservedUsd: 0,
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Agenda's shipped settings record usage beyond the former default limit", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agenda-uncapped-"));
+	try {
+		const settings = loadSettings(agendaSettingsPath);
+		const path = join(dir, "usage.jsonl");
+		appendFileSync(
+			path,
+			JSON.stringify({
+				model: role.model,
+				inputTokens: 0,
+				outputTokens: 102_000_000,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				usd: 51,
+				at: 1,
+			}) + "\n",
+		);
+		const budget = openAgendaBudget(settings, dir, {});
+		const { client, requests } = fixture([{ output: [message("{}")] }]);
+		expect(budget.path).toBe(path);
+		expect(budget.limitUsd).toBeNull();
+		expect(budget.meter.reserve).toBeUndefined();
+		expect(budget.meter.spentUsd()).toBe(51);
+		expect(
+			await openaiMemoryModel({ role, meter: budget.meter, client })(
+				"data",
+				{},
+				"decide",
+			),
+		).toMatchObject({ raw: "{}" });
+		expect(requests).toHaveLength(1);
+		expect(budget.meter.spentUsd()).toBeGreaterThan(51);
+		expect(openAgendaBudget(settings, dir, {}).meter.spentUsd()).toBeCloseTo(
+			budget.meter.spentUsd(),
+			10,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("the stateless Anthropic SDK request is uncached and reserves its full uncached envelope", async () => {

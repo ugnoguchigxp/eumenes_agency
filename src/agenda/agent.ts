@@ -12,6 +12,8 @@ import {
 	defaultSpeechIntervalSec,
 	IDLE_PLAN_MS,
 	RESEARCH_RETRY_MS,
+	RETURN_LINES,
+	returnSummarySchema,
 	RUNNING_THEME_OVERLAP,
 	researchTtlMs,
 	TOPIC_RECENT_MS,
@@ -72,6 +74,10 @@ import {
 import { asksQuestion, linksIn, normalize, themeOverlap } from "./text.ts";
 
 export type { AgendaDeps } from "./state.ts";
+
+const returnReason = "戻ってきた相手に、離れていた間のことをまとめて伝える";
+const returnText = (count: number) =>
+	`離れていた間に伝えたこと（${count}件）をまとめて伝える`;
 
 /**
  * The researcher sees the request alone: the addresses in the user's words it rests on go with it.
@@ -135,7 +141,7 @@ export interface AgendaAgent {
 	researchReturned(r: {
 		ticketId: string;
 		at: number;
-		status: "succeeded" | "failed";
+		status: "succeeded" | "failed" | "cancelled";
 		note: NoteRef | null;
 	}): void;
 	/**
@@ -151,6 +157,20 @@ export interface AgendaAgent {
 	}): void;
 	/** The user called an assignment off: it is dropped, no failure is told. */
 	assignmentEnded(r: { itemId: string; at: number; status: "dropped" }): void;
+	/**
+	 * The host saw the user come back after a while (`awayMs`). `lines` are what the agent told
+	 * the conversation meanwhile and the user has not answered, newest first, each with what it
+	 * rests on: one promised line gathers the newest of them (forgetting any ref drops it). An
+	 * earlier welcome back not said yet gives way to this one. Null: nothing to gather.
+	 */
+	returned(r: {
+		at: number;
+		awayMs: number;
+		lines: readonly {
+			readonly text: string;
+			readonly refs: readonly string[];
+		}[];
+	}): AgendaItem | null;
 	/** The host delivered (or failed to deliver) a speak ticket. */
 	recordDelivery(r: {
 		ticketId: string;
@@ -542,6 +562,12 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				st.epoch++;
 				// A line written ahead is stale now; its item may go to the reply instead.
 				dropReady();
+				// A welcome back not said yet is the reply's now: it tells what was done meanwhile.
+				for (const i of st.items)
+					if (i.away && i.status === "open") {
+						i.status = "dropped";
+						i.endedAt = s.at;
+					}
 			} else {
 				// The question offered to this reply is asked when the reply asks one.
 				const offered = st.offeredAsk;
@@ -590,6 +616,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				tickets: [] as AgendaTicket[],
 			};
 			if (st.stopped) return { ...base, skipped: "stopped" };
+			if (signal.aborted) return { ...base, skipped: null };
 			endQuiet(st, now);
 			// The researcher's time limit only: an assignment's deadline is the host's.
 			if (
@@ -658,8 +685,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					? await speakWay(now, host, signal, repeats, checkedNow)
 					: first;
 			const line = settleLine(s, now, host, signal);
-			// Stopped while they were out: nothing is started or said.
-			if (st.stopped) {
+			// Put unsent work back if this step was stopped, even if it has already resumed.
+			if (st.stopped || signal.aborted) {
 				takeBack(p.tickets);
 				takeBack(assigned);
 				dropReady();
@@ -668,7 +695,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					plan: p.planned,
 					check: p.checked,
 					repeats,
-					skipped: "stopped",
+					skipped: st.stopped ? "stopped" : null,
 				};
 			}
 			// Nothing left to say and nothing on the way: the next plan digs into an interest.
@@ -772,6 +799,10 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		researchReturned(r) {
 			const t = st.issued.get(r.ticketId);
 			if (!t || t.kind !== "research") return;
+			if (r.status === "cancelled") {
+				takeBack([t]);
+				return;
+			}
 			st.issued.delete(r.ticketId);
 			if (st.researching?.ticket.id === r.ticketId) st.researching = null;
 			wantPlan(st);
@@ -885,6 +916,33 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			);
 			wantPlan(st);
 			st.lastInfoAt = Math.max(st.lastInfoAt, r.at);
+		},
+
+		returned(r) {
+			for (const i of st.items)
+				if (i.away && i.status === "open") {
+					i.status = "dropped";
+					i.endedAt = r.at;
+				}
+			const lines = r.lines
+				.filter((l) => !l.refs.some((x) => st.forgotten.has(x)))
+				.slice(0, RETURN_LINES);
+			if (!lines.length) return null;
+			const item = makeItem(st, {
+				kind: "talk",
+				text: returnText(lines.length),
+				refs: [...new Set(lines.flatMap((l) => l.refs))],
+				value: 5,
+				reason: returnReason,
+				promised: true,
+				createdAt: r.at,
+				away: {
+					minutes: Math.round(r.awayMs / 60_000),
+					lines: lines.map((l) => l.text),
+				},
+			});
+			st.items.push(item);
+			return item;
 		},
 
 		assignmentEnded(r) {
@@ -1115,7 +1173,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				.map((i) => ({
 					id: i.id,
 					kind: i.kind === "research" ? "research" : "talk",
-					text: i.text,
+					// A v1 reader can speak this as an ordinary promised line and keep every other item.
+					text: i.away ? `${i.text}\n${JSON.stringify(i.away)}` : i.text,
 					refs: [...i.refs],
 					value: i.value,
 					reason: i.reason,
@@ -1137,6 +1196,27 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 	};
 }
 
+function restoredReturn(item: AgendaSnapshot["items"][number]) {
+	if (item.kind !== "talk" || !item.promised || item.reason !== returnReason)
+		return undefined;
+	if (item.away) return item.away;
+	const newline = item.text.indexOf("\n");
+	if (newline < 0) return undefined;
+	try {
+		const detail = returnSummarySchema.safeParse(
+			JSON.parse(item.text.slice(newline + 1)),
+		);
+		if (
+			detail.success &&
+			item.text.slice(0, newline) === returnText(detail.data.lines.length)
+		)
+			return detail.data;
+	} catch {
+		// Ordinary talk can contain a newline. Keep it as text if it has no valid summary.
+	}
+	return undefined;
+}
+
 /**
  * Puts back what a snapshot kept. Running work comes back queued (its researcher or its speech did
  * not survive the restart); ids go on after the highest restored one.
@@ -1149,10 +1229,11 @@ function restore(st: AgendaState, given: AgendaSnapshot): void {
 	for (const x of s.items) {
 		if (seen.has(x.id)) continue;
 		seen.add(x.id);
+		const away = restoredReturn(x);
 		st.items.push({
 			id: x.id,
 			kind: x.kind,
-			text: x.text,
+			text: away ? returnText(away.lines.length) : x.text,
 			refs: x.refs,
 			value: x.value,
 			reason: x.reason,
@@ -1170,6 +1251,7 @@ function restore(st: AgendaState, given: AgendaSnapshot): void {
 			...(x.delegatedTo !== undefined ? { delegatedTo: x.delegatedTo } : {}),
 			...(x.question !== undefined ? { question: x.question } : {}),
 			...(x.progress !== undefined ? { progress: x.progress } : {}),
+			...(away ? { away } : {}),
 		});
 	}
 	const highest = Math.max(

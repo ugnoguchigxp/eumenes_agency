@@ -33,6 +33,7 @@ export type { GoalDecisionAdmission } from "./goal-progress-store.ts";
 export type * from "./goal-progress-contracts.ts";
 export {
 	canResolveGoalQuestion,
+	goalBlockedQuestionCriteria,
 	goalOwnerQuestionCriteria,
 } from "./goal-progress-contracts.ts";
 export {

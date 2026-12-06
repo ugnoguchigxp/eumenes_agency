@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	canResolveGoalQuestion,
+	goalBlockedQuestionCriteria,
 	goalOwnerQuestionCriteria,
 } from "./goal-progress-contracts.ts";
 import { randomUUID } from "node:crypto";
@@ -80,13 +81,21 @@ const keyArgs = ({ principal, goalId, goalRevision }: GoalProgressKey) =>
 	[principal, goalId, goalRevision] as const;
 const goalQuestionRef = (
 	key: GoalProgressKey,
-	{ criterionIds, missing }: Pick<GoalQuestion, "criterionIds" | "missing">,
+	{
+		blocker,
+		criterionIds,
+		missing,
+	}: Pick<GoalQuestion, "criterionIds" | "missing"> & {
+		readonly blocker?: GoalQuestion["blocker"];
+	},
 ) =>
-	contentDigest([
-		keyArgs(key),
-		[...new Set(criterionIds)].sort(),
-		missing.trim(),
-	]);
+	blocker
+		? contentDigest([keyArgs(key), "blocker", blocker.kind, blocker.targetRef])
+		: contentDigest([
+				keyArgs(key),
+				[...new Set(criterionIds)].sort(),
+				missing.trim(),
+			]);
 const keyWhere = "principal=? AND goal_id=? AND goal_revision=?";
 const terminal = (phase: GoalPhase) =>
 	phase === "completed" || phase === "withdrawn" || phase === "superseded";
@@ -132,7 +141,7 @@ function readyOrNeedsUser(
 	criteria: GoalProgressState["criteria"],
 	questions: readonly GoalQuestion[],
 ): GoalPhase {
-	const blocked = goalOwnerQuestionCriteria(questions, criteria);
+	const blocked = goalBlockedQuestionCriteria(questions, criteria);
 	return blocked.size &&
 		!criteria.some(({ id, status }) => status === "open" && !blocked.has(id))
 		? "needs_user"
@@ -713,7 +722,10 @@ export function createGoalProgressStore(owners: {
 			const phase =
 				progress.currentWorkId || progress.phase === "verifying"
 					? progress.phase
-					: readyOrNeedsUser(progress.state.criteria, progress.state.questions);
+					: readyOrNeedsUser(
+							progress.state.criteria,
+							progress.state.questions.filter(({ blocker }) => !blocker),
+						);
 			const advanced = advance(db, progress, {
 				phase,
 				dueAtMs: phase === "ready" ? null : progress.dueAtMs,
@@ -842,6 +854,14 @@ export function createGoalProgressStore(owners: {
 							},
 				);
 			}
+			if (step.kind === "act" || step.kind === "verify") {
+				const blocked = goalBlockedQuestionCriteria(
+					questions,
+					progress.state.criteria,
+				);
+				if (step.criterionIds.some((id) => blocked.has(id)))
+					return { status: "forbidden" };
+			}
 			switch (step.kind) {
 				case "act": {
 					const allowed =
@@ -885,10 +905,35 @@ export function createGoalProgressStore(owners: {
 					phase = "waiting";
 					break;
 				case "ask": {
+					const { blocker } = step;
+					const target = blocker?.targetRef;
+					if (
+						target &&
+						!step.criterionIds.includes(target) &&
+						target !== progress.state.sourceRef &&
+						!progress.state.evidence.some(({ ref }) => ref === target)
+					)
+						return { status: "forbidden" };
 					const id = goalQuestionRef(key, step);
-					const matching = questions.filter(
+					const legacy = goalQuestionRef(key, { ...step, blocker: undefined });
+					const priorQuestions = questions.filter(
+						(question) => !question.owner && !("workConfirmation" in question),
+					);
+					const referenced =
+						step.questionRef &&
+						priorQuestions.find(
+							(question) =>
+								question.ref === step.questionRef &&
+								question.criterionIds.some((criterion) =>
+									step.criterionIds.includes(criterion),
+								),
+						);
+					if (step.questionRef && !referenced) return { status: "forbidden" };
+					const matching = priorQuestions.filter(
 						(question) =>
-							!question.owner && goalQuestionRef(key, question) === id,
+							question === referenced ||
+							goalQuestionRef(key, question) === id ||
+							(!question.blocker && goalQuestionRef(key, question) === legacy),
 					);
 					if (
 						matching.some(
@@ -906,6 +951,7 @@ export function createGoalProgressStore(owners: {
 								criterionIds: step.criterionIds,
 								missing: step.missing,
 								question: step.question,
+								...(blocker && { blocker }),
 								...(observation && {
 									configurationAtCreation: observation.ref,
 								}),
@@ -914,6 +960,10 @@ export function createGoalProgressStore(owners: {
 								}),
 							},
 						];
+					else if (blocker && !prior.blocker)
+						questions = questions.map((question) =>
+							question === prior ? { ...question, blocker } : question,
+						);
 					if (
 						admission.retryWhileAsking?.dueAtMs &&
 						admission.retryWhileAsking.dueAtMs > admission.nowMs

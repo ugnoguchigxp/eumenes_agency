@@ -257,6 +257,7 @@ export const makeItem = (
 				| "progress"
 				| "checkedRequest"
 				| "topic"
+				| "away"
 			>
 		>,
 ): AgendaItem => ({

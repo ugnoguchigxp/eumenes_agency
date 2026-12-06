@@ -20,7 +20,7 @@
 		}
 	},
 	"spend": {
-		"limitUsd": 50,
+		"limitUsd": null,
 		"pricing": {
 			"claude-haiku-5-5": {
 				"input": 0.1,

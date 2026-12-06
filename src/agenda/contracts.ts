@@ -97,6 +97,12 @@ export const OPEN_LIMITS = { ask: 4, research: 6, talk: 4 } as const;
 export const PLAN_ADD_LIMITS = { ask: 2, research: 3, talk: 2 } as const;
 
 export const agendaKinds = ["ask", "research", "talk"] as const;
+/** What one welcome back gathers at most (the newest). */
+export const RETURN_LINES = 3;
+export const returnSummarySchema = z.strictObject({
+	minutes: z.number().int().min(0),
+	lines: z.array(z.string()).max(RETURN_LINES),
+});
 export type AgendaKind = (typeof agendaKinds)[number];
 
 /** One thing to do. `refs` say what it rests on; forgetting any of them drops it. */
@@ -141,6 +147,15 @@ export interface AgendaItem {
 	lastDecline?: { readonly reason: string; readonly at: number } | null;
 	/** What it is about, as the plan names it: in a talk, said while the user is on that topic. */
 	readonly topic?: string;
+	/**
+	 * `talk` only: the user came back after a while, and these are what the agent told the
+	 * conversation meanwhile that the user has not answered (its promised reports, an assignee's
+	 * question). The line gathers them once; `minutes` is how long the user was away.
+	 */
+	readonly away?: {
+		readonly minutes: number;
+		readonly lines: readonly string[];
+	};
 }
 
 /**
@@ -177,6 +192,8 @@ export const agendaSnapshotSchema = z.strictObject({
 				delegatedTo: z.string().optional(),
 				question: z.string().nullable().optional(),
 				progress: z.string().nullable().optional(),
+				// Read snapshots made before the 0.1.19-compatible encoding.
+				away: returnSummarySchema.optional(),
 			}),
 		)
 		.max(200),

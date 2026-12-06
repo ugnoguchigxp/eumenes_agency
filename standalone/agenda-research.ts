@@ -12,6 +12,7 @@ import {
 } from "./claude.ts";
 import { apiKeyFromEnvironment } from "./api-keys.ts";
 import { settleOpenAI } from "./openai.ts";
+import { reserveProviderCall } from "./providers.ts";
 import { openaiUsage } from "./usage.ts";
 import {
 	codexWebNoteWriter,
@@ -39,28 +40,39 @@ export function webNoteWriter(input: {
 	const client =
 		input.client ?? createClaudeClient({ maxRetries: 1, timeout: 180_000 });
 	let searches = 0;
-	const writer: NoteWriter = async (request) => {
+	const writer: NoteWriter = async (request, _delegatedTo, signal) => {
+		const maxTokens = noteTokens + input.role.thinkingHeadroom;
 		const messages: Anthropic.MessageParam[] = [
 			{ role: "user", content: request },
 		];
 		// pause_turn: the server's search loop paused; re-send to let it resume.
 		for (let round = 0; round < 3; round++) {
-			const r = await client.messages.create({
-				model: input.role.model,
-				max_tokens: noteTokens + input.role.thinkingHeadroom,
-				output_config: { effort: input.role.effort },
-				system: webNoteSystem(input.today()),
-				messages,
-				tools: [
-					{
-						type: "web_search_20250305",
-						name: "web_search",
-						max_uses: input.maxUses ?? 3,
-					},
-				],
-			});
-			input.meter.record(r.model, r.usage);
+			signal?.throwIfAborted();
+			const account = reserveProviderCall(input.role, input.meter, maxTokens);
+			const r = await client.messages.create(
+				{
+					model: input.role.model,
+					service_tier: "standard_only",
+					max_tokens: maxTokens,
+					output_config: { effort: input.role.effort },
+					system: webNoteSystem(input.today()),
+					messages,
+					tools: [
+						{
+							type: "web_search_20250305",
+							name: "web_search",
+							max_uses: input.maxUses ?? 3,
+						},
+					],
+				},
+				{
+					...(input.meter.reserve ? { maxRetries: 0 } : {}),
+					...(signal ? { signal } : {}),
+				},
+			);
+			account.claude.record(r.model, r.usage);
 			searches += r.usage.server_tool_use?.web_search_requests ?? 0;
+			signal?.throwIfAborted();
 			if (r.stop_reason === "pause_turn") {
 				messages.push({ role: "assistant", content: r.content });
 				continue;
@@ -103,20 +115,32 @@ export function openaiWebNoteWriter(input: {
 			maxRetries: 1,
 			timeout: 180_000,
 		});
-	const record = input.meter.recordProvider?.bind(input.meter);
-	if (!record) throw new Error("OpenAI requires normalized usage accounting");
 	let searches = 0;
-	const writer: NoteWriter = async (request) => {
-		const r = await client.responses.create({
-			model: input.role.model,
-			instructions: webNoteSystem(input.today()),
-			input: request,
-			store: false,
-			reasoning: { effort: input.role.effort },
-			max_output_tokens: noteTokens + input.role.thinkingHeadroom,
-			tools: [{ type: "web_search" }],
-			max_tool_calls: input.maxUses ?? 3,
-		});
+	const writer: NoteWriter = async (request, _delegatedTo, signal) => {
+		signal?.throwIfAborted();
+		const maxTokens = noteTokens + input.role.thinkingHeadroom;
+		const { record } = reserveProviderCall(
+			{ ...input.role, provider: "openai" },
+			input.meter,
+			maxTokens,
+		);
+		const r = await client.responses.create(
+			{
+				model: input.role.model,
+				instructions: webNoteSystem(input.today()),
+				input: request,
+				store: false,
+				service_tier: "default",
+				reasoning: { effort: input.role.effort },
+				max_output_tokens: maxTokens,
+				tools: [{ type: "web_search" }],
+				max_tool_calls: input.maxUses ?? 3,
+			},
+			{
+				...(input.meter.reserve ? { maxRetries: 0 } : {}),
+				...(signal ? { signal } : {}),
+			},
+		);
 		searches += r.output.filter((i) => i.type === "web_search_call").length;
 		const cut =
 			r.status === "incomplete" &&
@@ -135,7 +159,8 @@ export function openaiWebNoteWriter(input: {
 				)
 				.join("")
 				.trim();
-		} else text = settleOpenAI(r, input.role.model, (u) => record(u)).trim();
+		} else text = settleOpenAI(r, input.role.model, record).trim();
+		signal?.throwIfAborted();
 		if (text === "")
 			throw new Error(
 				cut ? "メモを書く前に出力の上限に達した" : "調べた結果が空だった",
@@ -172,13 +197,15 @@ export function agendaWebNoteWriter(
 	input: Parameters<typeof webNoteWriterFor>[0],
 ) {
 	const command = Bun.which("codex");
-	return command
-		? {
-				backend: "codex" as const,
-				...codexWebNoteWriter({ today: input.today, command }),
-			}
-		: {
-				backend: input.role.provider ?? "anthropic",
-				...webNoteWriterFor(input),
-			};
+	if (!command)
+		return {
+			backend: input.role.provider ?? "anthropic",
+			...webNoteWriterFor(input),
+		};
+	const research = codexWebNoteWriter({ today: input.today, command });
+	const writer: NoteWriter = async (...args) => {
+		input.meter.assertWithinLimit();
+		return research.writer(...args);
+	};
+	return { ...research, backend: "codex" as const, writer };
 }

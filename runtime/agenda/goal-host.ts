@@ -8,6 +8,7 @@ import {
 	RESEARCH_RETRY_MS,
 	type AgendaAgent,
 	type AgendaGoalContext,
+	type AgendaSnapshot,
 	type GoalWorkPlan,
 	type NoteRef,
 	type Quiet,
@@ -38,7 +39,7 @@ import {
 	type GoalMemoryRef,
 	type HostMemory,
 } from "./host-memory.ts";
-import { openSnapshotFile } from "./state-file.ts";
+import { openSnapshotFile, type SnapshotFile } from "./state-file.ts";
 import { createMockDocStore, type MockDocStore, type NoteDoc } from "./docs.ts";
 import {
 	contentDigest,
@@ -73,6 +74,8 @@ export interface GoalHostEvent {
 export interface GoalHostOptions {
 	readonly dir: string;
 	readonly eumenesRoot?: string;
+	/** Scope of the old unscoped file, when this host used that scope exclusively. */
+	readonly legacyAgendaScopeKey?: string;
 	readonly principal: string;
 	readonly scopes: () => readonly string[];
 	readonly workspace: string;
@@ -165,12 +168,9 @@ export async function openGoalHost(options: GoalHostOptions) {
 		contentDigest(notes.map(noteDigest));
 	const readNote = (id: string, scopeKey = options.opportunity().scopeKey) =>
 		options.scopes().includes(scopeKey) ? readScopedNote(scopeKey, id) : null;
-	let agendaScope = options.opportunity().scopeKey;
-	let snapshot: ReturnType<typeof openSnapshotFile> | null = null;
 	let standaloneMemory: HostMemory | null = null;
 	try {
 		if (!bindings) {
-			snapshot = openSnapshotFile(join(options.dir, `agenda-${home}.json`));
 			if (!options.shared && !options.memoryModel)
 				throw new Error("goal_memory_model_required");
 			standaloneMemory =
@@ -186,24 +186,50 @@ export async function openGoalHost(options: GoalHostOptions) {
 		throw e;
 	}
 	const memory = bindings?.memory ?? standaloneMemory!;
-	let offered: AgendaGoalContext | null = null;
-	const createAgent = (restore: ReturnType<AgendaAgent["snapshot"]> | null) =>
-		createAgendaAgent({
+	type ScopedAgenda = {
+		scopeKey: string;
+		agent: AgendaAgent;
+		file: SnapshotFile | null;
+	};
+	let agenda: ScopedAgenda | null = null;
+	const snapshots = new Map<string, AgendaSnapshot>();
+	let offered: { agenda: ScopedAgenda; context: AgendaGoalContext } | null =
+		null;
+	const saveAgenda = (state: ScopedAgenda) => {
+		const saved = state.agent.snapshot(now());
+		if (state.file) state.file.save(saved);
+		else snapshots.set(state.scopeKey, saved);
+	};
+	const enterScope = (scopeKey: string): ScopedAgenda => {
+		if (!options.scopes().includes(scopeKey))
+			throw new Error("goal_scope_forbidden");
+		if (agenda?.scopeKey === scopeKey) return agenda;
+		const filename =
+			scopeKey === options.legacyAgendaScopeKey
+				? `agenda-${home}.json`
+				: `agenda-${contentDigest([principal, scopeKey])}.json`;
+		const file = bindings
+			? null
+			: openSnapshotFile(join(options.dir, filename));
+		const restore = file?.loaded ?? snapshots.get(scopeKey);
+		const agent = createAgendaAgent({
 			llm: options.llm,
 			startedAt: now(),
 			clock: options.clock ?? ((at) => new Date(at).toISOString()),
-			goalContext: () => offered,
+			goalContext: () =>
+				offered?.agenda.agent === agent && options.scopes().includes(scopeKey)
+					? offered.context
+					: null,
 			notes: () =>
-				options.scopes().includes(agendaScope) ? listNotes(agendaScope) : [],
+				options.scopes().includes(scopeKey) ? listNotes(scopeKey) : [],
 			...(restore ? { restore } : {}),
 		});
-	let agent = createAgent(snapshot?.loaded ?? null);
-	const enterScope = (scopeKey: string) => {
-		if (agendaScope === scopeKey) return;
-		const saved = agent.snapshot(now());
-		agent.setStopped(true);
-		agent = createAgent(saved);
-		agendaScope = scopeKey;
+		if (agenda) {
+			saveAgenda(agenda);
+			agenda.agent.setStopped(true);
+		}
+		agenda = { scopeKey, agent, file };
+		return agenda;
 	};
 	const access = () => ({ principal, scopeKeys: options.scopes() });
 	const scopeAccess = (scopeKey: string) => ({
@@ -216,6 +242,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 	let plannedKey: string | null = null;
 	let plannedAt = 0;
 	let lastTickAt = Number.NEGATIVE_INFINITY;
+	let lastTickScope: string | null = null;
 	let wakeRequested = true;
 	let retryAt: number | null = null;
 	let retried = false;
@@ -237,8 +264,10 @@ export async function openGoalHost(options: GoalHostOptions) {
 		return next;
 	};
 
-	const quiet = () =>
-		bindings?.quiet() ?? options.shared?.quiet() ?? agent.view().quiet;
+	const quiet = (scopeKey: string) =>
+		bindings?.quiet() ??
+		options.shared?.quiet() ??
+		enterScope(scopeKey).agent.view().quiet;
 	const idleBlock = (scopeKey: string, speech = false) => {
 		if (!options.scopes().includes(scopeKey)) return "scope_unavailable";
 		const at = now();
@@ -246,7 +275,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 		if (!state.active || state.scopeKey !== scopeKey)
 			return "inactive_conversation";
 		if (state.busy) return "conversation_busy";
-		const q = quiet();
+		const q = quiet(scopeKey);
 		if ((q.allUntil ?? 0) > at || (speech && (q.speechUntil ?? 0) > at))
 			return "quiet";
 		return null;
@@ -895,8 +924,9 @@ export async function openGoalHost(options: GoalHostOptions) {
 		]);
 		if (plannedKey === key && now() < plannedAt + IDLE_PLAN_MS) return;
 		const id = randomUUID();
-		enterScope(scopeKey);
-		offered = { id, ...input };
+		const state = enterScope(scopeKey);
+		const { agent } = state;
+		offered = { agenda: state, context: { id, ...input } };
 		try {
 			agent.infoChanged(now());
 			const step = await agent.step(
@@ -904,6 +934,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 				() => ({ busy: idleBlock(scopeKey) !== null }),
 				signal,
 			);
+			if (signal.aborted || agenda !== state || idleBlock(scopeKey)) return;
 			if (!step.plan) {
 				if (!signal.aborted) retryPlan();
 				return;
@@ -918,7 +949,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 			retried = false;
 			retryAt = null;
 			trace("goal_analysis", decision);
-			if (signal.aborted || idleBlock(scopeKey)) return;
+			if (signal.aborted || agenda !== state || idleBlock(scopeKey)) return;
 			plannedKey = key;
 			plannedAt = now();
 			const proposal = decision.delegation;
@@ -960,6 +991,9 @@ export async function openGoalHost(options: GoalHostOptions) {
 	const tick = (signal = new AbortController().signal) =>
 		serialized(async () => {
 			lastTickAt = now();
+			const { scopeKey } = options.opportunity();
+			if (lastTickScope !== scopeKey) infoChanged();
+			lastTickScope = scopeKey;
 			wakeRequested = false;
 			if (retryAt !== null && retryAt <= lastTickAt) retryAt = null;
 			const rows = workRows();
@@ -971,14 +1005,14 @@ export async function openGoalHost(options: GoalHostOptions) {
 			}
 			const pendingReports = store.pendingReports(principal);
 			const report = pendingReports.find(
-				(entry) => entry.work.scopeKey === options.opportunity().scopeKey,
+				(entry) => entry.work.scopeKey === scopeKey,
 			);
 			if (report && !signal.aborted) {
 				await deliver(report, signal);
 				if (!idleBlock(report.work.scopeKey, true)) return;
 			}
 			try {
-				await plan(options.opportunity().scopeKey, signal, rows);
+				await plan(scopeKey, signal, rows);
 			} finally {
 				if (signal.aborted) wakeRequested = true;
 			}
@@ -989,7 +1023,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 		if (!active || !options.scopes().includes(scopeKey)) return null;
 		const at = now();
 		if (workRows().some(open)) return Math.max(at, lastTickAt + 1000);
-		const q = quiet();
+		const q = quiet(scopeKey);
 		const due: number[] = [];
 		if (
 			store.pendingReports(principal).some((r) => r.work.scopeKey === scopeKey)
@@ -1001,7 +1035,11 @@ export async function openGoalHost(options: GoalHostOptions) {
 			.list(scopeAccess(scopeKey), "mock")
 			.flatMap(({ goal }) => (goal?.status === "adopted" ? [goal] : []));
 		if (goals.length) {
-			due.push(wakeRequested ? at : lastTickAt + IDLE_PLAN_MS);
+			due.push(
+				wakeRequested || lastTickScope !== scopeKey
+					? at
+					: lastTickAt + IDLE_PLAN_MS,
+			);
 			if (retryAt !== null) due.push(retryAt);
 			for (const goal of goals) {
 				const prep = store.preparation(goal.goalId, goal.revision);
@@ -1035,26 +1073,38 @@ export async function openGoalHost(options: GoalHostOptions) {
 		},
 		replyTools: (events?: ReplyToolEvents) => {
 			const scopeKey = options.opportunity().scopeKey;
-			enterScope(scopeKey);
-			return createAgendaReplyTools({
-				agent,
+			const state = enterScope(scopeKey);
+			const tools = createAgendaReplyTools({
+				agent: state.agent,
 				read: (id) => readNote(id, scopeKey),
 				now,
 				...(events ? { events } : {}),
 			});
+			const current = () =>
+				agenda === state &&
+				options.opportunity().scopeKey === scopeKey &&
+				options.scopes().includes(scopeKey);
+			return {
+				...tools,
+				async call(...args: Parameters<typeof tools.call>) {
+					if (!current()) return { content: "refused: scope_changed" };
+					const result = await tools.call(...args);
+					if (!current()) return { content: "refused: scope_changed" };
+					saveAgenda(state);
+					return result;
+				},
+			};
 		},
 		observe: (said: Parameters<AgendaAgent["observe"]>[0]) => {
-			const { scopeKey } = options.opportunity();
-			if (!options.scopes().includes(scopeKey))
-				throw new Error("goal_scope_forbidden");
-			enterScope(scopeKey);
+			const state = enterScope(options.opportunity().scopeKey);
 			infoChanged();
-			agent.observe(said);
-			snapshot?.save(agent.snapshot(now()));
+			state.agent.observe(said);
+			saveAgenda(state);
 		},
 		setQuiet: (quiet: Parameters<AgendaAgent["setQuiet"]>[0]) => {
-			agent.setQuiet(quiet);
-			snapshot?.save(agent.snapshot(now()));
+			const state = enterScope(options.opportunity().scopeKey);
+			state.agent.setQuiet(quiet);
+			saveAgenda(state);
 		},
 		list: () => {
 			const rows = workRows();
@@ -1165,9 +1215,13 @@ export async function openGoalHost(options: GoalHostOptions) {
 		close: async () => {
 			await pending;
 			try {
-				if (!options.shared) await standaloneMemory?.close();
+				if (agenda) saveAgenda(agenda);
 			} finally {
-				await standaloneStore?.close();
+				try {
+					if (!options.shared) await standaloneMemory?.close();
+				} finally {
+					await standaloneStore?.close();
+				}
 			}
 		},
 	};

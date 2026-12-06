@@ -367,3 +367,98 @@ test("the normal host wakes for background work, holds it while typing and cance
 		session.close();
 	}
 });
+
+test("stop aborts an in-flight plan and resume starts a fresh step", async () => {
+	const clock = fakeClock();
+	const docs = createMockDocStore();
+	const plans: AbortSignal[] = [];
+	const agent = createAgendaAgent({
+		startedAt: 0,
+		llm: {
+			complete(_req, signal) {
+				plans.push(signal);
+				return new Promise(() => {});
+			},
+		},
+	});
+	const session = createAgendaSession({
+		...clock,
+		agent,
+		steward: null,
+		docs,
+		research: createMockWebResearch({ docs, writer: fixedWriter, delayMs: 0 }),
+		reply: async () => "",
+		emit: () => undefined,
+	});
+	try {
+		session.start();
+		await clock.advance(0);
+		expect(plans.map((signal) => signal.aborted)).toEqual([false]);
+		session.stop();
+		expect(plans[0]?.aborted).toBe(true);
+		await clock.advance(0);
+		expect(plans).toHaveLength(1);
+		session.resume();
+		await clock.advance(0);
+		expect(plans.map((signal) => signal.aborted)).toEqual([true, false]);
+	} finally {
+		session.close();
+	}
+});
+
+test("stop cancels research, keeps the promise queued, and discards a late note", async () => {
+	const clock = fakeClock();
+	const docs = createMockDocStore();
+	const runs: {
+		signal: AbortSignal;
+		finish: (note: Awaited<ReturnType<typeof fixedWriter>>) => void;
+	}[] = [];
+	const agent = createAgendaAgent({
+		llm: model,
+		startedAt: 0,
+		notes: docs.list,
+	});
+	const session = createAgendaSession({
+		...clock,
+		agent,
+		steward: null,
+		docs,
+		research: createMockWebResearch({
+			docs,
+			delayMs: 0,
+			writer: (_request, _delegatedTo, signal) =>
+				new Promise((finish) => runs.push({ signal: signal!, finish })),
+		}),
+		reply: async () => "確認しました。",
+		emit: () => undefined,
+	});
+	try {
+		agent.observe({ id: "u1", who: "user", text: "メモの内容を調べて", at: 0 });
+		const request = agent.requestResearch({ text: "メモの内容", at: 0 });
+		if (!("item" in request)) throw new Error("the research must be queued");
+		session.start();
+		await clock.advance(0);
+		expect(runs).toHaveLength(1);
+		session.stop();
+		expect(runs[0]?.signal.aborted).toBe(true);
+		expect(
+			agent.view().items.find((i) => i.id === request.item.id)?.status,
+		).toBe("open");
+		runs[0]?.finish(await fixedWriter("取消済み"));
+		await clock.advance(0);
+		expect(docs.list()).toEqual([]);
+		expect(runs).toHaveLength(1);
+
+		session.resume();
+		await clock.advance(0);
+		expect(runs).toHaveLength(2);
+		runs[1]?.finish(await fixedWriter("メモの内容"));
+		await clock.advance(0);
+		expect(docs.list().map(({ title }) => title)).toEqual(["メモ: メモの内容"]);
+		expect(
+			agent.view().items.find((i) => i.id === request.item.id)?.status,
+		).toBe("done");
+	} finally {
+		session.close();
+	}
+});

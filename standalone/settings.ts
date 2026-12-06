@@ -42,7 +42,7 @@ export const experimentSettingsSchema = z.strictObject({
 		judge: roleSchema.optional(),
 	}),
 	spend: z.strictObject({
-		limitUsd: z.number().positive(),
+		limitUsd: z.number().positive().nullable(),
 		pricing: z.record(z.string(), priceSchema),
 	}),
 	budget: budgetConfigSchema.partial().optional(),
@@ -119,7 +119,6 @@ const spendRecordSchema = z.strictObject({
 	at: z.number(),
 });
 
-/** Append-only JSONL spend log; the running total is kept in memory after the first read. */
 export function openSpendMeter(
 	settings: ExperimentSettings,
 	path = spendPath,
@@ -129,6 +128,11 @@ export function openSpendMeter(
 			resolve(process.env.AGENCY_API_LEDGER),
 			Number(process.env.AGENCY_API_LIMIT_USD ?? "10"),
 		);
+	return openSpendLog(settings, path);
+}
+
+/** Append-only JSONL spend log; the running total is kept in memory after the first read. */
+function openSpendLog(settings: ExperimentSettings, path: string): UsageMeter {
 	mkdirSync(dirname(path), { recursive: true });
 	let total = 0;
 	if (existsSync(path)) {
@@ -158,7 +162,8 @@ export function openSpendMeter(
 			total += usd;
 		},
 		assertWithinLimit() {
-			if (total >= limitUsd) throw new Error(`spend_limit_reached:${limitUsd}`);
+			if (limitUsd !== null && total >= limitUsd)
+				throw new Error(`spend_limit_reached:${limitUsd}`);
 		},
 		record(model: string, usage: Anthropic.Usage) {
 			// An unknown served model (e.g. a fallback) is charged at the highest known rate,
@@ -189,4 +194,22 @@ export function openSpendMeter(
 			total += usd;
 		},
 	};
+}
+
+/** A configured limit uses the reserving ledger. Otherwise Agenda records actual usage. */
+export function openAgendaBudget(
+	settings: ExperimentSettings,
+	dataDir: string,
+	env: NodeJS.ProcessEnv = process.env,
+) {
+	const shared = env.AGENCY_API_LEDGER;
+	const configuredLimit =
+		env.AGENCY_API_LIMIT_USD ?? (shared ? 10 : settings.spend.limitUsd);
+	if (configuredLimit === null) {
+		const path = resolve(dataDir, "usage.jsonl");
+		return { meter: openSpendLog(settings, path), path, limitUsd: null };
+	}
+	const limitUsd = Number(configuredLimit);
+	const path = resolve(shared || resolve(dataDir, "api-usage.jsonl"));
+	return { meter: openApiMeter(path, limitUsd), path, limitUsd };
 }

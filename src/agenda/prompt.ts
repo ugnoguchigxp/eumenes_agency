@@ -215,6 +215,7 @@ export function composeSystem(persona: string = defaultPersona): string {
 		"- ask: 相手が答えやすい、やわらかい一つの質問にし、「？」で終えます。聞くのは一つのことだけで、「〜と、〜も」のように二つ聞きません。直前の会話につながるなら、その流れのまま聞きます。",
 		"- talk: メモ（note）をもとに、雑談として話題を振ります。例:「ご存じでしたか？ XXのYYYが新しくなったそうです。詳細をメモにまとめてあるので、表示しましょうか？」。頼まれた調べもの（requested）や、自分が調べておくと言ったもの（promised）なら、できたことと要点を短く伝え、メモを表示できることを添えます。promised は相手に頼まれたものではないので、「お願いされた」「頼まれていた」とは言わず、「調べておくと言っていた」のように言います。メモにないことは足しません。調べた結果を伝えるときは、答えの中心（人の名前、数字、結論）を必ず入れます。talk は「表示しましょうか？」で締め、said にある質問をもう一度付け足しません。",
 		"- note が null の talk は、item.text（あなたの考えや知っていること）を、雑談として一、二文で話します。確かでないことは、そう添えます。メモの表示は申し出ません。",
+		"- item.away があれば、相手は away.minutes 分ぶりに戻ってきたところです。away.lines は、相手が離れている間にあなたがこの会話に書いたことで、相手はまだ答えていません。戻ってきたことに一言ふれ、lines をまとめて短く伝えます。lines にないことは足さず、lines の文をそのまま繰り返しません。",
 		"- quiet.endedSecAgo があれば、相手が頼んだ静かな時間は、その秒数前にもう終わっています。静かにしてと頼まれたことを理由に見送りません。",
 		"- said の at は、その発言の時刻です。経過した時間は、at と now（今の時刻）から読みます。",
 		"- item は hoursAgo 時間前に作ったものです。「明日」「今夜」などの言い方は、今の時刻（now）に合わせて直します。予定がもう済んだなど、今では意味のない内容なら見送ります。",
@@ -494,6 +495,14 @@ export function composeData(input: ComposeInput): string {
 			...(input.item.requested ? { requested: true } : {}),
 			...(input.item.promised && !input.item.requested
 				? { promised: true }
+				: {}),
+			...(input.item.away
+				? {
+						away: {
+							minutes: input.item.away.minutes,
+							lines: input.item.away.lines,
+						},
+					}
 				: {}),
 		},
 		note: input.note

@@ -3,6 +3,8 @@ export { wordsSinceAsked } from "./asked.ts";
 export {
 	decideGoalStep,
 	goalStepSchema,
+	questionOffered,
+	type GoalQuestionBlocker,
 	type GoalStep,
 	type GoalStepContext,
 } from "./goal-step.ts";

@@ -4,7 +4,7 @@
  * after each exchange), the researcher's notes (Markdown files) and the agent's snapshot (the
  * promises still open and the quiet, agenda-state.json) stay in data/agenda/; the agent's
  * working memory does not.
- * Cost is recorded in data/agenda/usage.jsonl and never capped.
+ * Direct API usage goes to data/agenda/usage.jsonl by default.
  *
  *   zsh -l scripts/api-entry.zsh standalone/agenda.ts [--interval 10|60|300]
  *       [--no-plan] [--log PATH | --no-log]
@@ -15,7 +15,7 @@
 import { emitKeypressEvents, createInterface } from "node:readline";
 import { rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { runRespond } from "../src/index.ts";
+import { LlmCallError, runRespond } from "../src/index.ts";
 import {
 	createAgendaAgent,
 	defaultSpeechIntervalSec,
@@ -33,6 +33,7 @@ import { createSteeringInbox } from "eumenes-steer";
 import {
 	createAgendaResearch,
 	createMockDocStore,
+	codexGoalDesigner,
 	hasGoalSource,
 	openAgendaGoals,
 	openHostMemory,
@@ -44,8 +45,7 @@ import { agendaWebNoteWriter } from "./agenda-research.ts";
 import { apiKeyFromEnvironment } from "./api-keys.ts";
 import { createChatLog, chatsDir, printAbove } from "./chat-loop.ts";
 import { createProviderLlm, createProviderReply } from "./providers.ts";
-import { loadSettings, settingsDigest } from "./settings.ts";
-import { openUncappedMeter } from "./always-on-host.ts";
+import { loadSettings, openAgendaBudget, settingsDigest } from "./settings.ts";
 import { createRecordStore } from "../examples/virtual-eumenes/agenda/records.ts";
 import {
 	llmWriter,
@@ -146,7 +146,13 @@ async function main() {
 			? undefined
 			: resolve(import.meta.dir, "../config/agenda-luna.json"),
 	);
-	const meter = openUncappedMeter(settings, resolve(dataDir, "usage.jsonl"));
+	const {
+		meter,
+		path: ledgerPath,
+		limitUsd,
+	} = openAgendaBudget(settings, dataDir);
+	const sessionStartUsd = limitUsd === null ? meter.spentUsd() : 0;
+	const limitLabel = limitUsd === null ? "上限なし" : `上限 $${limitUsd}`;
 	const llm = createProviderLlm(settings.llm.background, meter);
 	const chat = createProviderReply(settings.llm.main, meter);
 	if (args.fresh) {
@@ -174,10 +180,10 @@ async function main() {
 	// Work delegated to a toolchain goes to its mock (Eumenes runs the real toolchain).
 	const researchWriter = searcher?.writer ?? llmWriter(llm);
 	const research = createAgendaResearch({
-		writer: (request, delegatedTo) =>
+		writer: (request, delegatedTo, signal) =>
 			delegatedTo
 				? mockToolchainWork(request, delegatedTo)
-				: researchWriter(request),
+				: researchWriter(request, undefined, signal),
 		docs,
 		// The stand-in's note comes when it is written: no made-up wait on top.
 		delayMs: 0,
@@ -231,7 +237,6 @@ async function main() {
 
 	let showPlan = args.showPlan;
 	let closed = false;
-	const sessionStart = meter.spentUsd();
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	rl.setPrompt("> ");
 	// Everything shown goes through clean(): only this CLI's own dim codes reach the terminal.
@@ -249,10 +254,17 @@ async function main() {
 		);
 	};
 	let running: AgendaSession | undefined;
+	const designGoal = codexGoalDesigner({
+		apiKey: apiKeyFromEnvironment("openai"),
+	});
 	const goals = hasGoalSource()
 		? await openAgendaGoals({
 				dir: goalsDir,
-				codexApiKey: apiKeyFromEnvironment("openai"),
+				legacyAgendaScopeKey: "personal",
+				designer: (context, signal) => {
+					meter.assertWithinLimit();
+					return designGoal(context, signal);
+				},
 				principal: "local:agenda",
 				scopes: () => ["personal"],
 				shared: {
@@ -274,10 +286,19 @@ async function main() {
 					busy: !running?.isIdle(),
 					scopeKey: "personal",
 				}),
-				workLimit: () =>
-					meter.spentUsd() - sessionStart < settings.spend.limitUsd
-						? Number.POSITIVE_INFINITY
-						: 0,
+				workLimit: () => {
+					try {
+						meter.assertWithinLimit();
+						return Number.POSITIVE_INFINITY;
+					} catch (error) {
+						if (
+							error instanceof LlmCallError &&
+							error.reasonCode === "spend_limit"
+						)
+							return 0;
+						throw error;
+					}
+				},
 				...(args.goalAnalysisMs !== undefined
 					? { analysisMs: args.goalAnalysisMs }
 					: {}),
@@ -589,10 +610,17 @@ async function main() {
 			out(dim(`  plan ${showPlan ? "on" : "off"}`));
 		} else if (cmd === "/agenda") {
 			const v = agent.view();
+			let spend: string;
+			if (limitUsd === null) {
+				spend = `実績 $${meter.spentUsd().toFixed(4)}`;
+			} else {
+				const { knownUsd, reservedUsd } = meter.summary();
+				spend = `精算 $${knownUsd.toFixed(4)}・予約 $${reservedUsd.toFixed(4)}`;
+			}
 			out(
 				dim(
 					[
-						`researching: ${v.researching?.text ?? "なし"} / unanswered ${v.unanswered} / spend $${(meter.spentUsd() - sessionStart).toFixed(4)}${searcher ? ` + web search ${searcher.searches()} 回` : ""}`,
+						`researching: ${v.researching?.text ?? "なし"} / unanswered ${v.unanswered} / APIトークン ${spend} / ${limitLabel}${searcher ? ` / Web検索 ${searcher.searches()} 回` : ""}`,
 						...v.items
 							.filter((i) => i.status === "open" || i.status === "doing")
 							.map(
@@ -661,7 +689,7 @@ async function main() {
 			);
 		} else if (cmd === "/stop") {
 			session.stop();
-			out(dim("  停止しました（/resume で再開）"));
+			out(dim("  自動処理を停止しました（/resume で再開）"));
 		} else if (cmd === "/resume") {
 			session.resume();
 			out(dim("  再開しました"));
@@ -672,6 +700,11 @@ async function main() {
 	console.log(
 		dim(
 			`agenda / 調べもの: ${searcher ? (searcher.backend === "codex" ? "Web検索（Codex SDK・Luna）" : `Web検索（${searcher.backend}）`) : "mock"} / 記憶 ${memory.known().length}件・メモ ${docs.list().length}件 / 話しかけの最短間隔 ${args.interval}秒 / background ${settings.llm.background.model} (${settings.llm.background.effort}) / log ${args.log ?? "off"}\ncommands: /agenda /goals /notes /show <id> /memory /records /plan /stop /resume /quit`,
+		),
+	);
+	console.log(
+		dim(
+			`APIトークン費用 ${limitLabel}（記録 ${ledgerPath}）。Codex SDK と Web 検索のサービス利用料は別計上です。`,
 		),
 	);
 	if (restored.length)
@@ -735,12 +768,12 @@ async function main() {
 			.then(async () => {
 				// The exchange that finished meanwhile may have asked for research.
 				saveState();
-				log.write({ type: "end", spentUsd: meter.spentUsd() - sessionStart });
-				console.log(
-					dim(
-						`\nspend this session $${(meter.spentUsd() - sessionStart).toFixed(4)}`,
-					),
-				);
+				const spentUsd =
+					limitUsd === null
+						? meter.spentUsd() - sessionStartUsd
+						: meter.localSpentUsd();
+				log.write({ type: "end", spentUsd });
+				console.log(dim(`\nAPIトークン実績（今回） $${spentUsd.toFixed(4)}`));
 				try {
 					await goals?.close();
 				} finally {

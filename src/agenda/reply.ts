@@ -585,13 +585,30 @@ export function agendaReplyMessages(input: {
 	// neither says it is still working on it nor apologises for it.
 	const users = view.said.filter((s) => s.who === "user");
 	const before = users.at(-2);
+	// What a welcome back said since then was heard already: the reply does not tell it again.
+	const welcomed = new Set(
+		view.items
+			.filter(
+				(i) =>
+					i.away &&
+					i.status === "done" &&
+					before !== undefined &&
+					(i.endedAt ?? 0) > before.at,
+			)
+			.flatMap((i) => i.refs),
+	);
 	const away =
 		before && input.now - before.at >= WHILE_AWAY_MS
 			? {
 					hoursSinceYourLastWords:
 						Math.round((input.now - before.at) / 360_000) / 10,
 					finishedMeanwhile: input.notes
-						.filter((n) => n.at > before.at && n.at <= input.now)
+						.filter(
+							(n) =>
+								n.at > before.at &&
+								n.at <= input.now &&
+								!welcomed.has(`note:${n.id}`),
+						)
 						.map((n) => ({ id: n.id, title: n.title, summary: n.summary })),
 					note: "finishedMeanwhile のメモは、相手がいない間に完成している（調べ中ではない）。今の日付は now のとおり。",
 				}

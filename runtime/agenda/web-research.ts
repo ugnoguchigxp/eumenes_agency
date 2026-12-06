@@ -7,6 +7,7 @@ export interface WrittenNote {
 export type NoteWriter = (
 	request: string,
 	delegatedTo?: string,
+	signal?: AbortSignal,
 ) => Promise<WrittenNote>;
 
 // Eumenes profile:web.note@2 and skill:web.note@3, used by toolchain:web.note@4.
@@ -197,10 +198,12 @@ export function codexWebNoteWriter(input: {
 		});
 	let searches = 0;
 	const tokens = { input: 0, cachedInput: 0, output: 0 };
-	const writer: NoteWriter = async (request) => {
+	const writer: NoteWriter = async (request, _delegatedTo, cancel) => {
 		if (request.length > codexRequestMaxChars)
 			throw new Error("調べものの依頼が長すぎます");
-		const signal = AbortSignal.timeout(codexDeadlineMs);
+		const deadline = AbortSignal.timeout(codexDeadlineMs);
+		const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
+		signal.throwIfAborted();
 		const r = await turn(
 			`${webNoteSystem(input.today())}\n\n依頼:\n${request}`,
 			signal,
