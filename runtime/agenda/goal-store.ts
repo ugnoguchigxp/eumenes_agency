@@ -55,6 +55,7 @@ export interface StoredGoal {
 	readonly desiredState: string;
 	readonly priority: number;
 	readonly status: "proposed" | "adopted" | "withdrawn" | "completed";
+	readonly updatedAt: string;
 }
 type GoalsRow = Omit<StoredGoal, "goalId"> & { id: string };
 
@@ -253,6 +254,17 @@ const documentMigration = {
 	CREATE INDEX goal_design_documents_scope ON goal_design_documents(principal, scope_key);`,
 } as const;
 
+const slotHistoryMigration = {
+	id: "agency-goals/0007-slot-history",
+	after: [goalPolicyMigration.id],
+	sql: `CREATE TABLE goal_slot_history (
+		principal TEXT NOT NULL,
+		goal_id TEXT PRIMARY KEY NOT NULL REFERENCES goals_ledger(id) ON DELETE CASCADE,
+		slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 10)
+	);
+	CREATE INDEX goal_slot_history_principal ON goal_slot_history(principal);`,
+} as const;
+
 export const goalMigrations = [
 	migration,
 	preparationMigration,
@@ -260,6 +272,7 @@ export const goalMigrations = [
 	documentMigration,
 	progressMigration,
 	goalPolicyMigration,
+	slotHistoryMigration,
 ] as const;
 
 export async function openGoalStore(
@@ -328,6 +341,20 @@ export function createGoalStore(
 				"SELECT goal_id FROM goal_slots WHERE principal=? AND slot=?",
 			)
 			.get(principal, slot)?.goal_id;
+	const bindings = (db: Database, principal: string) =>
+		db
+			.query<{ slot: number; goalId: string }, [string]>(
+				"SELECT slot, goal_id AS goalId FROM goal_slots WHERE principal=? ORDER BY slot",
+			)
+			.all(principal);
+	const archiveSlot = (
+		db: Database,
+		principal: string,
+		{ slot, goalId }: { slot: number; goalId: string },
+	) =>
+		db
+			.query("INSERT INTO goal_slot_history VALUES (?, ?, ?)")
+			.run(principal, goalId, slot);
 	const atSlot = (db: Database, access: GoalAccess, target: GoalTarget) => {
 		slotNumber(target.slot);
 		const id = occupant(db, access.principal, target.slot);
@@ -352,6 +379,23 @@ export function createGoalStore(
 			)
 			.all(principal)
 			.map(record);
+	const deliveredMockReportsInTransaction = (
+		db: Database,
+		access: GoalAccess,
+	) =>
+		db
+			.query<{ payload: string }, [string]>(
+				"SELECT payload FROM goal_reports WHERE principal=? AND state='delivered' AND mode='mock' ORDER BY rowid",
+			)
+			.all(access.principal)
+			.map((row) => JSON.parse(row.payload) as GoalReport)
+			.filter((report) => access.scopeKeys.includes(report.work.scopeKey))
+			.map(({ id, work, goalRevision, text }) => ({
+				id,
+				goalId: work.request.goalId,
+				goalRevision,
+				text,
+			}));
 	const activePermit = (
 		db: Database,
 		principal: string,
@@ -435,6 +479,27 @@ export function createGoalStore(
 			WHERE principal=? AND goal_id=? AND goal_revision=? AND mode='goal'`)
 			.get(principal, id, revision);
 
+	function chooseSlot(db: Database, access: GoalAccess) {
+		const occupied = bindings(db, access.principal);
+		for (let slot = 1; slot <= GOAL_SLOTS; slot++) {
+			if (!occupied.some((binding) => binding.slot === slot))
+				return { slot, goalId: null };
+		}
+		const completed = new Map(
+			visible(db, access)
+				.filter((goal) => goal.status === "completed")
+				.map((goal) => [goal.goalId, Date.parse(goal.updatedAt)]),
+		);
+		const [oldest] = occupied
+			.flatMap((binding) => {
+				const completedAt = completed.get(binding.goalId);
+				return completedAt === undefined ? [] : [{ ...binding, completedAt }];
+			})
+			.sort((a, b) => a.completedAt - b.completedAt || a.slot - b.slot);
+		if (!oldest) throw new Error("goal_slots_full");
+		return oldest;
+	}
+
 	function registerInTransaction(
 		db: Database,
 		access: GoalAccess,
@@ -468,15 +533,18 @@ export function createGoalStore(
 				ledgerScopeKey,
 				input.operationKey,
 			);
-		const slot =
-			requestedSlot ??
-			replay?.slot ??
-			Array.from({ length: GOAL_SLOTS }, (_, i) => i + 1).find(
-				(i) => !occupant(db, access.principal, i),
-			);
-		if (slot === undefined) throw new Error("goal_slots_full");
+		const specified = requestedSlot ?? replay?.slot;
+		const chosen =
+			specified === undefined
+				? chooseSlot(db, access)
+				: { slot: specified, goalId: null };
+		const { slot } = chosen;
 		if (replay && replay.slot !== slot) throw new Error("operation_conflict");
-		if (!replay && occupant(db, access.principal, slot))
+		if (
+			!replay &&
+			requestedSlot !== null &&
+			occupant(db, access.principal, slot)
+		)
 			throw new Error("goal_slot_occupied");
 		const { sourceMessageIds, ...adoption } = input;
 		const goal = goals.adoptInTransaction(db, ledgerAccess(access), {
@@ -485,25 +553,31 @@ export function createGoalStore(
 			...(sourceMessageIds ? { sourceMessageIds: [...sourceMessageIds] } : {}),
 		});
 		if (!replay) {
-			db.query("INSERT INTO goal_slots VALUES (?, ?, ?)").run(
-				access.principal,
-				slot,
-				goal.id,
-			);
+			if (chosen.goalId !== null) {
+				archiveSlot(db, access.principal, { slot, goalId: chosen.goalId });
+				db.query(
+					"UPDATE goal_slots SET goal_id=? WHERE principal=? AND slot=?",
+				).run(goal.id, access.principal, slot);
+			} else {
+				db.query("INSERT INTO goal_slots VALUES (?, ?, ?)").run(
+					access.principal,
+					slot,
+					goal.id,
+				);
+			}
 			db.query("INSERT INTO goal_slot_operations VALUES (?, ?, ?, ?)").run(
 				access.principal,
 				ledgerScopeKey,
 				input.operationKey,
 				slot,
 			);
-		}
-		if (!replay)
 			initializeProgress(
 				db,
 				access.principal,
 				{ ...goal, goalId: goal.id },
 				options,
 			);
+		}
 		return goal;
 	}
 	function reviseInTransaction(
@@ -615,11 +689,36 @@ export function createGoalStore(
 				)
 				.map((goal) => [goal.goalId, goal]),
 		);
+		const slots = new Map(
+			bindings(db, access.principal).map(({ slot, goalId }) => [slot, goalId]),
+		);
 		return Array.from({ length: GOAL_SLOTS }, (_, index) => {
 			const slot = index + 1;
-			const id = occupant(db, access.principal, slot);
+			const id = slots.get(slot);
 			return { slot, goal: id ? (byId.get(id) ?? null) : null };
 		});
+	}
+
+	function completedHistoryInTransaction(db: Database, access: GoalAccess) {
+		const history = db
+			.query<{ formerSlot: number; goalId: string }, [string]>(
+				"SELECT slot AS formerSlot, goal_id AS goalId FROM goal_slot_history WHERE principal=?",
+			)
+			.all(access.principal);
+		if (!history.length) return [];
+		const byId = new Map(
+			visible(db, access).map((goal) => [goal.goalId, goal]),
+		);
+		return history
+			.flatMap(({ formerSlot, goalId }) => {
+				const goal = byId.get(goalId);
+				return goal?.status === "completed" ? [{ formerSlot, goal }] : [];
+			})
+			.sort(
+				(a, b) =>
+					Date.parse(b.goal.updatedAt) - Date.parse(a.goal.updatedAt) ||
+					a.formerSlot - b.formerSlot,
+			);
 	}
 
 	return {
@@ -711,6 +810,9 @@ export function createGoalStore(
 		goal: (access: GoalAccess, id: string) =>
 			store.read((db) => visible(db, access).find((g) => g.goalId === id)),
 		listInTransaction,
+		completedHistoryInTransaction,
+		completedHistory: (access: GoalAccess) =>
+			store.readSnapshot((db) => completedHistoryInTransaction(db, access)),
 		goalAtSlotInTransaction: atSlot,
 		list: (access: GoalAccess, mode?: GoalMode) =>
 			store.readSnapshot((db) => listInTransaction(db, access, mode)),
@@ -734,6 +836,8 @@ export function createGoalStore(
 				const goal = atSlot(db, access, target);
 				if (goal.status !== "completed" && goal.status !== "withdrawn")
 					throw new Error("goal_state_conflict");
+				if (goal.status === "completed")
+					archiveSlot(db, access.principal, target);
 				db.query("DELETE FROM goal_slots WHERE principal=? AND slot=?").run(
 					access.principal,
 					target.slot,
@@ -885,22 +989,9 @@ export function createGoalStore(
 					.all(principal)
 					.map((row) => JSON.parse(row.payload) as GoalReport),
 			),
+		deliveredMockReportsInTransaction,
 		deliveredReports: (access: GoalAccess) =>
-			store.read((db) =>
-				db
-					.query<{ payload: string }, [string]>(
-						"SELECT payload FROM goal_reports WHERE principal=? AND state='delivered' AND mode='mock' ORDER BY rowid",
-					)
-					.all(access.principal)
-					.map((row) => JSON.parse(row.payload) as GoalReport)
-					.filter((report) => access.scopeKeys.includes(report.work.scopeKey))
-					.map(({ id, work, goalRevision, text }) => ({
-						id,
-						goalId: work.request.goalId,
-						goalRevision,
-						text,
-					})),
-			),
+			store.read((db) => deliveredMockReportsInTransaction(db, access)),
 		setReport: (id: string, state: "delivered" | "invalidated") =>
 			store.write((db) => {
 				db.query(

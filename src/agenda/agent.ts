@@ -61,12 +61,14 @@ import {
 	planSystem,
 } from "./prompt.ts";
 import {
+	clearDig,
 	createState,
 	isAssignment,
 	makeItem,
 	nextId,
 	notes,
 	remember,
+	retryDig,
 	wantPlan,
 	type AgendaDeps,
 	type AgendaState,
@@ -102,6 +104,7 @@ export interface AgendaView {
 	readonly researching: AgendaItem | null;
 	readonly planDue: boolean;
 	readonly unanswered: number;
+	readonly awaitingUserAnswer: boolean;
 }
 
 export interface AgendaAgent {
@@ -133,6 +136,8 @@ export interface AgendaAgent {
 	 * (`promisedOnly`) no plan, and only promised lines.
 	 */
 	nextAt(now: number, host?: StepHost): number | null;
+	/** Next plan if the host stays available and no new information arrives. */
+	nextPlanAt(now: number, host?: StepHost): number | null;
 	/** The host's answer to a research ticket: accepted, or refused (busy researcher). */
 	researchStarted(ticketId: string, accepted: boolean, at: number): void;
 	/**
@@ -234,6 +239,21 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		askCheck: askCheckSystem(),
 	});
 	if (deps.restore) restore(st, deps.restore);
+	const nextPlanAt = (now: number, host?: StepHost) => {
+		if (st.stopped || paused(st, now) || host?.busy || host?.promisedOnly)
+			return null;
+		if (st.planDue) return Math.max(now, st.planRetryAt ?? now);
+		if (canDig(st, now)) return now;
+		return Math.max(
+			now,
+			Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) + IDLE_PLAN_MS,
+		);
+	};
+	const infoChanged = (at: number) => {
+		clearDig(st);
+		wantPlan(st);
+		st.lastInfoAt = Math.max(st.lastInfoAt, at);
+	};
 	const researchingItem = () =>
 		st.researching
 			? (st.items.find((i) => i.id === st.researching!.ticket.itemId) ?? null)
@@ -371,6 +391,24 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			let next = nextResearch(st, now);
 			if (next && next.checkedRequest === undefined) {
 				checked = await check(st, next, now, signal);
+				const fromDig = st.digResearch.delete(next.id);
+				if (
+					checked.verdict === "covered" &&
+					fromDig &&
+					!next.requested &&
+					!next.promised &&
+					!st.stopped &&
+					!paused(st, now) &&
+					!signal.aborted &&
+					!st.planDue &&
+					st.ready === null &&
+					!st.items.some((i) => i.status === "open" || i.status === "doing")
+				)
+					retryDig(
+						st,
+						[{ kind: "research", why: "covered" }],
+						checked.coveredBy,
+					);
 				if (checked.verdict === "covered" || checked.verdict === "failed")
 					next = null;
 			}
@@ -545,6 +583,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				...(s.calls?.length ? { calls: structuredClone([...s.calls]) } : {}),
 			});
 			if (s.who === "user") {
+				clearDig(st);
 				// The user talking ends a quiet for speech: they are here (user, 2026-11-09: after
 				// "そろそろ寝よう" set seven hours of quiet, six more minutes of talk got no word of
 				// its own). Asked for again, the reply sets it again; a pause of everything stays.
@@ -592,10 +631,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			}
 		},
 
-		infoChanged(at) {
-			wantPlan(st);
-			st.lastInfoAt = Math.max(st.lastInfoAt, at);
-		},
+		infoChanged,
 
 		// One reply at a time (the hosts serialize the user's turns): a second offer replaces the first.
 		askForReply(now) {
@@ -726,15 +762,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			if (st.quiet.speechUntil !== null && st.quiet.speechUntil > now)
 				times.push(st.quiet.speechUntil);
 			// Off screen nothing is planned: a plan that is due waits for the screen.
-			if (!promisedOnly) {
-				if (st.planDue) times.push(Math.max(now, st.planRetryAt ?? now));
-				// Nothing that may be said (topics from elsewhere wait while the talk goes on): dig now.
-				if (canDig(st, now)) times.push(now);
-				times.push(
-					Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) +
-						IDLE_PLAN_MS,
-				);
-			}
+			const planAt = nextPlanAt(now, host);
+			if (planAt !== null) times.push(planAt);
 			if (st.researching === null) {
 				for (const i of st.items)
 					if (i.status === "open" && i.kind === "research" && !isAssignment(i))
@@ -784,6 +813,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			return times.length ? Math.max(now, Math.min(...times)) : null;
 		},
 
+		nextPlanAt,
+
 		researchStarted(ticketId, accepted, at) {
 			const t = st.issued.get(ticketId);
 			if (!t || t.kind !== "research" || accepted) return;
@@ -805,8 +836,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			}
 			st.issued.delete(r.ticketId);
 			if (st.researching?.ticket.id === r.ticketId) st.researching = null;
-			wantPlan(st);
-			st.lastInfoAt = Math.max(st.lastInfoAt, r.at);
+			infoChanged(r.at);
 			if (r.status === "failed") {
 				researchFailed(t, r.at);
 				return;
@@ -914,8 +944,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					createdAt: r.at,
 				}),
 			);
-			wantPlan(st);
-			st.lastInfoAt = Math.max(st.lastInfoAt, r.at);
+			infoChanged(r.at);
 		},
 
 		returned(r) {
@@ -958,8 +987,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			closeAssignment(item);
 			for (const [id, t] of st.issued)
 				if (t.kind === "research" && t.itemId === item.id) st.issued.delete(id);
-			wantPlan(st);
-			st.lastInfoAt = Math.max(st.lastInfoAt, r.at);
+			infoChanged(r.at);
 		},
 
 		recordDelivery(r) {
@@ -1116,10 +1144,12 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 
 		setStopped(s) {
 			st.stopped = s;
+			if (s) clearDig(st);
 			st.epoch++;
 		},
 
 		forget(refs) {
+			clearDig(st);
 			for (const r of refs) st.forgotten.add(r);
 			// Fixed point: words and items resting on forgotten refs go, and what rests on them.
 			const gone = (rs: readonly string[]) =>
@@ -1156,6 +1186,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			researching: structuredClone(researchingItem()),
 			planDue: st.planDue,
 			unanswered: st.unanswered,
+			awaitingUserAnswer: askBlocked(st),
 		}),
 
 		snapshot: (now) => ({

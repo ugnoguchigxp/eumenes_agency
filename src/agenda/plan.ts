@@ -14,6 +14,7 @@ import {
 	type AgendaItem,
 	type AgendaKind,
 	type GoalWorkPlan,
+	type NoteRef,
 	type PlanOutcome,
 	type PlanOutput,
 } from "./contracts.ts";
@@ -27,7 +28,13 @@ import {
 	sameTopic,
 	tiesToLatest,
 } from "./pacing.ts";
-import { asData, goalPlanInstructions, planData } from "./prompt.ts";
+import {
+	asData,
+	goalPlanInstructions,
+	planData,
+	planNotes,
+	reconsiderSystem,
+} from "./prompt.ts";
 import {
 	isAssignment,
 	known,
@@ -35,22 +42,19 @@ import {
 	notes,
 	record,
 	records,
+	retryDig,
 	stampOf,
 	unlimited,
-	wantPlan,
 	type AgendaState,
 } from "./state.ts";
 import { normalize, themeOverlap } from "./text.ts";
 
 const noteRef = (r: string) => (r.startsWith("note:") ? r.slice(5) : null);
 
-const nothing = (call: PlanOutcome["call"]): PlanOutcome => ({
-	added: [],
-	dropped: [],
-	rejected: [],
-	reasons: [],
-	call,
-});
+const visibleRetryNote = (st: AgendaState, note: NoteRef) =>
+	heldWhy(st, [`note:${note.id}`, ...note.refs], [note.title, note.summary]) ===
+		null &&
+	(st.deps.isNoteCurrent?.(note) ?? true);
 
 export async function plan(
 	st: AgendaState,
@@ -61,7 +65,19 @@ export async function plan(
 	const startGen = st.planGen;
 	// This plan digs (nothing was left to say); a new dig needs a new reason.
 	const digging = st.dig;
+	const retry = digging ? st.digRetry : null;
+	const trigger = retry ? "reconsideration" : digging ? "dig" : "scheduled";
+	const nothing = (call: PlanOutcome["call"]): PlanOutcome => ({
+		trigger,
+		added: [],
+		dropped: [],
+		rejected: [],
+		reasons: [],
+		call,
+	});
 	st.dig = false;
+	st.digRetry = null;
+	st.digResearch.clear();
 	// What the user asked not to bring up goes: its items are dropped, and the plan reads no record
 	// that carries a mark (the host leaves them out too; this is the second guard).
 	for (const i of st.items)
@@ -83,8 +99,17 @@ export async function plan(
 		(x) => recordHeld(st, `conflict:${x.ref}`, x.text) === null,
 	);
 	const notesNow = notes(st);
+	const covering = retry?.coveredBy
+		? notesNow.find(
+				(n) => `note:${n.id}` === retry.coveredBy && visibleRetryNote(st, n),
+			)
+		: undefined;
+	const notesShown = planNotes(
+		retry ? notesNow.filter((n) => visibleRetryNote(st, n)) : notesNow,
+		covering?.id,
+	);
 	const researching = st.researching;
-	const goalContext = st.deps.goalContext?.() ?? null;
+	const goalContext = retry ? null : (st.deps.goalContext?.() ?? null);
 	// The focus the plan names is that of the user's latest words as it reads them now.
 	const latestUser = st.said.filter((s) => s.who === "user").at(-1) ?? null;
 	const prompt = planData({
@@ -101,14 +126,15 @@ export async function plan(
 		conflicts: conflictsNow,
 		questions: hostNow.questions,
 		doNotRaise: suppressedTopics(st),
-		notes: notesNow,
+		notes: notesShown,
+		coveringNoteId: covering?.id ?? null,
 		researching: researching
 			? (st.items.find((i) => i.id === researching.ticket.itemId) ?? null)
 			: null,
 		quiet: st.quiet,
 		lastFocus: st.focus?.topic ?? null,
 		nothingToSay: digging,
-		refusedLastDig: digging ? st.refusedLastDig : [],
+		refusedLastDig: retry?.refusals ?? [],
 	});
 	const call = await callModel<PlanOutput & { goalWork?: GoalWorkPlan }>(
 		st.deps.llm,
@@ -116,9 +142,11 @@ export async function plan(
 		{
 			purpose: "think",
 			at: now,
-			system: goalContext
-				? `${st.instructions.plan}\n\n${goalPlanInstructions}`
-				: st.instructions.plan,
+			system: retry
+				? reconsiderSystem(st.deps.persona)
+				: goalContext
+					? `${st.instructions.plan}\n\n${goalPlanInstructions}`
+					: st.instructions.plan,
 			prompt: goalContext
 				? `${prompt}\n<goal_context>${asData(goalContext)}</goal_context>`
 				: prompt,
@@ -129,8 +157,15 @@ export async function plan(
 	);
 	if (!call.ok) {
 		const code = call.outcome.code === "aborted" ? "aborted" : "failed";
-		// Called off (the user spoke): the dig it was is still owed.
-		if (code === "aborted") st.dig ||= digging;
+		// A foreground interruption can defer the same dig. New input replaces it.
+		if (
+			code === "aborted" &&
+			st.epoch === startEpoch &&
+			st.planGen === startGen
+		) {
+			st.dig = digging;
+			st.digRetry = retry;
+		}
 		// A failed plan is tried again shortly, not left until the next news (which could be an
 		// hour away), and not in a tight loop either.
 		if (code === "failed") {
@@ -140,12 +175,25 @@ export async function plan(
 		return nothing(record("plan", now, null, false, code));
 	}
 	// The user spoke while the plan was out: it may add what was just answered. Plan again.
-	if (st.epoch !== startEpoch)
+	if (st.epoch !== startEpoch || (digging && st.planGen !== startGen))
 		return nothing(record("plan", now, call.usage, false, "stale"));
-	// What came while it was out (a returned note, a memory change) is planned on next.
 	if (st.planGen === startGen) st.planDue = false;
 	st.lastPlanAt = now;
 	st.planRetryAt = null;
+	const latestNotes = retry ? notes(st) : [];
+	if (
+		retry &&
+		notesShown.some(
+			(n) =>
+				!visibleRetryNote(st, n) ||
+				!latestNotes.some(
+					(latest) =>
+						latest.id === n.id && JSON.stringify(latest) === JSON.stringify(n),
+				),
+		)
+	)
+		return nothing(record("plan", now, call.usage, false, "stale"));
+	// What came while it was out (a returned note, a memory change) is planned on next.
 	const focus = call.value.focus.trim();
 	if (latestUser && focus !== "")
 		st.focus = { topic: focus, userId: latestUser.id };
@@ -155,7 +203,7 @@ export async function plan(
 		...plansNow.map((x) => `plan:${x.ref}`),
 		...goalsNow.map((x) => `goal:${x.ref}`),
 		...conflictsNow.map((x) => `conflict:${x.ref}`),
-		...notesNow.map((x) => `note:${x.id}`),
+		...(retry ? notesShown : notesNow).map((x) => `note:${x.id}`),
 	]);
 	const userSaid = new Set(
 		st.said.filter((s) => s.who === "user").map((s) => s.id),
@@ -238,6 +286,14 @@ export async function plan(
 			rejected.push(`${a.kind}:${code}`);
 			refused.push({ kind: a.kind, text: a.text.trim(), why: code });
 		};
+		if (retry && a.kind === "research") {
+			why("retry_no_research");
+			continue;
+		}
+		if (retry && added.length > 0) {
+			why("retry_limit");
+			continue;
+		}
 		if (text === "") {
 			why("empty");
 			continue;
@@ -365,19 +421,15 @@ export async function plan(
 	// A dig: no other until something new comes. One whose every proposal was refused (a theme
 	// researched already, say) digs once more at once, shown what was refused and why: running
 	// out of things to say is not decided on one try (user, 2026-11-09: "判定が浅すぎ").
-	if (digging) {
+	if (digging && !retry) {
 		st.dugAt = now;
-		if (added.length === 0 && refused.length > 0 && !st.digRetried) {
-			st.digRetried = true;
-			st.refusedLastDig = refused;
-			st.dig = true;
-			wantPlan(st);
-		} else {
-			st.digRetried = false;
-			st.refusedLastDig = [];
-		}
+		if (added.length === 0 && refused.length > 0) retryDig(st, refused);
+		else
+			for (const i of added)
+				if (i.kind === "research") st.digResearch.add(i.id);
 	}
 	return {
+		trigger,
 		added,
 		dropped,
 		rejected,

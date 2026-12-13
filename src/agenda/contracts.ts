@@ -369,6 +369,7 @@ export interface CallRecord {
 }
 
 export interface PlanOutcome {
+	readonly trigger: "scheduled" | "dig" | "reconsideration";
 	readonly added: readonly AgendaItem[];
 	readonly dropped: readonly string[];
 	readonly rejected: readonly string[];

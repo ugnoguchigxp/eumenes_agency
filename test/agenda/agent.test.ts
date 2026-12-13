@@ -1221,7 +1221,11 @@ describe("agenda agent", () => {
 				n === 2
 					? plan(add("research", "Oracleの経営陣", ["u1"]))
 					: n === 3
-						? plan(add("research", "ラリー・エリソンの来歴", ["u1"]))
+						? plan(
+								add("research", "ラリー・エリソンの来歴", ["u1"]),
+								add("talk", "経営陣の調査結果を共有", ["u1", "note:n1"]),
+								add("ask", "最高経営責任者は誰が好きか", ["u1"]),
+							)
 						: plan(),
 		});
 		const agent = make({ llm: m.llm, notes: () => [note] });
@@ -1241,10 +1245,135 @@ describe("agenda agent", () => {
 		).toEqual([
 			{ kind: "research", text: "Oracleの経営陣", why: "same_theme" },
 		]);
-		expect(again.tickets).toMatchObject([
-			{ kind: "research", text: "ラリー・エリソンの来歴" },
+		expect(again.plan?.rejected).toEqual([
+			"research:retry_no_research",
+			"ask:retry_limit",
 		]);
+		expect(again.tickets).toMatchObject([{ kind: "speak", noteId: "n1" }]);
 	});
+
+	test.each([
+		"share",
+		"nothing",
+		"no_reference",
+		"expired_before",
+		"expired_during",
+	] as const)(
+		"a check that covers the last dig proposal offers one bounded reconsideration (%s)",
+		async (mode) => {
+			const note: NoteRef = {
+				id: "older",
+				title: "砂利道を迂回する",
+				summary: "北側の入口から入れる",
+				at: 0,
+				refs: ["u1"],
+			};
+			const available = [
+				note,
+				...Array.from({ length: 29 }, (_, i) => ({
+					id: `newer${i}`,
+					title: "図書館",
+					summary: "開館時間",
+					at: i + 1,
+					refs: [],
+				})),
+			];
+			let valid = true;
+			const m = scripted({
+				plan: (d, n) => {
+					if (n === 2) return plan(add("research", "橋の通行規制", ["u1"]));
+					if (!d.refusedLastDig || mode === "nothing") return plan();
+					if (mode === "expired_during") valid = false;
+					return plan(add("talk", "入口を知らせる", ["u1", "note:older"]));
+				},
+				check: () => ({
+					verdict: "covered",
+					coveredBy: mode === "no_reference" ? null : "note:older",
+					request: null,
+					reason: "同じ通行規制",
+				}),
+			});
+			const agent = make({
+				llm: m.llm,
+				notes: () => available,
+				isNoteCurrent: (n) => n.id !== "older" || valid,
+			});
+			agent.observe({
+				id: "u1",
+				who: "user",
+				text: "週末に山を歩く予定",
+				at: 0,
+			});
+			await agent.step(0, idle, sig());
+			const first = await agent.step(1, idle, sig());
+			expect(first.check?.verdict).toBe("covered");
+			expect(first.tickets).toEqual([]);
+			expect(agent.nextPlanAt(2, { busy: true })).toBeNull();
+			expect(agent.nextPlanAt(2, idle())).toBe(2);
+			if (mode === "expired_before") valid = false;
+			const again = await agent.step(2, idle, sig());
+			const input = m.calls.filter((c) => c.kind === "plan").at(-1)!.data;
+			expect(input.refusedLastDig).toEqual([
+				{ kind: "research", why: "covered" },
+			]);
+			expect(input.notes).toHaveLength(12);
+			const expectedNote = mode !== "no_reference" && mode !== "expired_before";
+			expect(input.coveredBy).toBe(expectedNote ? "note:older" : undefined);
+			expect(
+				(input.notes as { id: string }[]).some((n) => n.id === "note:older"),
+			).toBe(expectedNote);
+			if (mode === "share") {
+				expect(again.tickets).toMatchObject([
+					{ kind: "speak", noteId: "older" },
+				]);
+				agent.recordDelivery({
+					ticketId: again.tickets[0]!.id,
+					at: 2,
+					status: "succeeded",
+				});
+			} else expect(again.tickets).toEqual([]);
+			expect(again.plan?.trigger).toBe("reconsideration");
+			await agent.step(3_599_999, idle, sig());
+			expect(m.count("plan")).toBe(3);
+			const later = await agent.step(3_600_003, idle, sig());
+			expect(later.plan?.trigger).toBe("scheduled");
+			expect(m.count("check")).toBe(1);
+		},
+	);
+
+	test.each(["user", "update", "stop"] as const)(
+		"the pending reconsideration cannot cross an interruption (%s)",
+		async (interrupt) => {
+			const m = scripted({
+				plan: (_d, n) =>
+					n === 2 ? plan(add("research", "橋の通行規制", ["u1"])) : plan(),
+				check: () => ({
+					verdict: "covered",
+					coveredBy: "note:n1",
+					request: null,
+					reason: "same",
+				}),
+			});
+			const agent = make({
+				llm: m.llm,
+				notes: () => [
+					{ id: "n1", title: "散歩道", summary: "北側の入口", at: 0, refs: [] },
+				],
+			});
+			agent.observe({ id: "u1", who: "user", text: "散歩に行く", at: 0 });
+			await agent.step(0, idle, sig());
+			await agent.step(1, idle, sig());
+			if (interrupt === "user")
+				agent.observe({ id: "u2", who: "user", text: "今日は家にいる", at: 2 });
+			if (interrupt === "update") agent.infoChanged(2);
+			if (interrupt === "stop") agent.setStopped(true);
+			const out = await agent.step(2, idle, sig());
+			expect(out.tickets).toEqual([]);
+			expect(out.plan?.trigger ?? null).toBe(
+				interrupt === "stop" ? null : "scheduled",
+			);
+		},
+	);
 
 	test("research it started from the user's words is talked about when it comes back, without the plan", async () => {
 		const notesNow: NoteRef[] = [];

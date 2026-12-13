@@ -1055,6 +1055,23 @@ export async function openGoalHost(options: GoalHostOptions) {
 		nextAt,
 		infoChanged,
 		reports: () => store.deliveredReports(access()),
+		completedHistory() {
+			const own = access();
+			const reports = new Map(
+				store.deliveredReports(own).map((report) => [report.goalId, report]),
+			);
+			return store.completedHistory(own).map(({ formerSlot, goal }) => {
+				const { goalId, desiredState, updatedAt: completedAt } = goal;
+				const report = reports.get(goalId);
+				return {
+					formerSlot,
+					goalId,
+					desiredState,
+					completedAt,
+					report: report ? { text: report.text } : null,
+				};
+			});
+		},
 		notes: () =>
 			options.scopes().includes(options.opportunity().scopeKey)
 				? listNotes(options.opportunity().scopeKey)

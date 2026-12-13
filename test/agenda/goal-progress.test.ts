@@ -55,22 +55,156 @@ async function fixture() {
 			openStore(file: string, migrations: readonly Migration[]): SharedStore;
 		}>,
 	]);
-	const service = goals.createGoalsService(() => new Date(20).toISOString());
-	const open = (legacy: boolean | "beforePolicies" = false) =>
-		sqlite.openStore(join(dir, "test.sqlite"), [
+	let now = 20;
+	const service = goals.createGoalsService(() => new Date(now).toISOString());
+	const open = (through?: (typeof goalMigrations)[number]["id"]) => {
+		const end = through
+			? goalMigrations.findIndex(({ id }) => id === through) + 1
+			: goalMigrations.length;
+		return sqlite.openStore(join(dir, "test.sqlite"), [
 			...goals.migrations,
-			...(legacy === "beforePolicies"
-				? goalMigrations.slice(0, -1)
-				: legacy
-					? goalMigrations.slice(0, -2)
-					: goalMigrations),
+			...goalMigrations.slice(0, end),
 		]);
+	};
 	return {
 		service,
 		open,
+		setTime(value: number) {
+			now = value;
+		},
 		close: () => rmSync(dir, { recursive: true, force: true }),
 	};
 }
+
+integration(
+	"a full pool reuses the oldest visible completion and keeps both goal identities",
+	async () => {
+		const f = await fixture();
+		let db = f.open("agency-goals/0006-read-policies");
+		let goals = createGoalStore(db, f.service, scopes);
+		const all = { ...access, scopeKeys: ["agenda", "other"] };
+		const registration = (name: string, scopeKey = "agenda") => ({
+			...input,
+			scopeKey,
+			desiredState: `Verify ${name}`,
+			operationKey: `register:${name}`,
+		});
+		try {
+			const initial = await Promise.all(
+				Array.from({ length: 9 }, (_, i) =>
+					goals.register(
+						all,
+						i + 1,
+						registration(`slot-${i + 1}`, i === 1 ? "other" : "agenda"),
+					),
+				),
+			);
+			await db.write((tx) => {
+				for (const [time, slot] of [
+					[25, 2],
+					[30, 6],
+					[30, 9],
+					[50, 1],
+				] as const) {
+					f.setTime(time);
+					f.service.completeInTransaction(
+						tx,
+						{ ...all, scopeKeys: ["explicit", "other"] },
+						initial[slot - 1]!.id,
+						{ expectedRevision: 1, source },
+					);
+				}
+			});
+			await goals.withdraw(
+				access,
+				{ slot: 4, goalId: initial[3]!.id, revision: 1 },
+				{ source },
+			);
+			await db.close();
+			db = f.open();
+			goals = createGoalStore(db, f.service, scopes);
+			const before = await goals.register(
+				access,
+				null,
+				registration("empty-first"),
+			);
+			const readHistory = () => goals.completedHistory(access);
+			const full = goals.list(all);
+			expect(full[9]?.goal?.goalId).toBe(before.id);
+			expect(readHistory()).toEqual([]);
+			await expect(
+				goals.register(access, 6, registration("explicit")),
+			).rejects.toThrow("goal_slot_occupied");
+			await expect(
+				db.write((tx) => {
+					goals.registerInTransaction(
+						tx,
+						access,
+						null,
+						registration("aborted"),
+					);
+					throw new Error("after_register");
+				}),
+			).rejects.toThrow("after_register");
+			expect(goals.list(all)).toEqual(full);
+			expect(readHistory()).toEqual([]);
+			const [first, tied, latest] = await Promise.all([
+				goals.register(access, null, registration("first")),
+				goals.register(access, null, registration("tied")),
+				goals.register(access, null, registration("latest")),
+			]);
+			const current = goals.list(all);
+			expect([
+				current[5]?.goal?.goalId,
+				current[8]?.goal?.goalId,
+				current[0]?.goal?.goalId,
+			]).toEqual([first.id, tied.id, latest.id]);
+			expect(first.id).not.toBe(initial[5]!.id);
+			expect(first.revision).toBe(1);
+			expect(current[1]).toEqual(full[1]);
+			expect(current[3]).toEqual(full[3]);
+			expect(
+				readHistory().map(({ formerSlot, goal }) => [
+					formerSlot,
+					goal.goalId,
+					goal.status,
+				]),
+			).toEqual([
+				[1, initial[0]!.id, "completed"],
+				[6, initial[5]!.id, "completed"],
+				[9, initial[8]!.id, "completed"],
+			]);
+			expect(goals.completedHistory({ ...all, scopeKeys: ["other"] })).toEqual(
+				[],
+			);
+			await expect(
+				goals.register(access, null, registration("full")),
+			).rejects.toThrow("goal_slots_full");
+			expect(
+				(await goals.register(access, null, registration("first"))).id,
+			).toBe(first.id);
+			expect((await goals.register(access, 6, registration("slot-6"))).id).toBe(
+				initial[5]!.id,
+			);
+			await expect(
+				goals.withdraw(
+					access,
+					{ slot: 6, goalId: initial[5]!.id, revision: 2 },
+					{ source },
+				),
+			).rejects.toThrow("goal_conflict");
+			expect(goals.list(all)).toEqual(current);
+			await db.close();
+			db = f.open();
+			goals = createGoalStore(db, f.service, scopes);
+			expect(readHistory()).toHaveLength(3);
+			expect(goals.list(all)).toEqual(current);
+		} finally {
+			await db.close();
+			f.close();
+		}
+	},
+);
 
 const readPolicy = (workspaceRef: string, policyGeneration = "v1") => ({
 	policyKey: workspaceRef,
@@ -194,7 +328,7 @@ integration(
 	"the policy migration preserves an unchanged active permit and declines an ambiguous old revocation",
 	async () => {
 		const f = await fixture();
-		const old = f.open("beforePolicies");
+		const old = f.open("agency-goals/0005-progress");
 		const goals = createGoalStore(old, f.service, scopes);
 		const key = await old.write((db) => {
 			const key = register(db, goals);
@@ -630,7 +764,7 @@ integration(
 	"old rows keep their mock owner and real progress uses the Goals ledger scope",
 	async () => {
 		const f = await fixture();
-		const old = f.open(true);
+		const old = f.open("agency-goals/0004-design-documents");
 		const key = await old.write((db) => {
 			const goal = f.service.adoptInTransaction(
 				db,

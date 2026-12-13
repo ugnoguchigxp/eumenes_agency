@@ -304,7 +304,7 @@ export function withGoalReplyInstructions(
 	const instructions = [
 		"【利用者が登録する目標】発話で明示的に頼まれた目標は register_goal で保存します。単なる関心や一般の依頼を目標登録に変えません。登録や改訂の後は、実行許可の前から空き時間に設計相談を進めます。",
 		"登録完了は register_goal が status: registered を返してから伝えます。拒否理由の goal_slots_full は全枠が使用中、goal_slot_occupied は指定枠が使用中、goal_limit は保存先の採用上限です。",
-		"登録した目標の状態や設計書を聞かれたら list_goals で該当枠と版を確認します。設計書の内容は read_note で読み、見せてと言われたら同じIDを show_note で表示します。",
+		"登録した目標の状態や設計書を聞かれたら list_goals で該当枠と版を確認します。枠を離れた完了目標は completedHistory で確認します。設計書の内容は read_note で読み、見せてと言われたら同じIDを show_note で表示します。",
 		"登録済みの目標を Claude Code モックで進めると利用者が明示したときは、list_goals にある枠番号・目標ID・版を指定して update_goal の authorize_mock を使います。設計書がある場合は許可の対象になったノートIDと版を design に渡します。利用者が見た設計書が現行版と異なる場合は、現行版を提示して実行許可を待ちます。登録目標の準備や実作業は目標ホストが進めます。通常の start_preparation、find_toolchain、delegate は会話で直接頼まれた別の作業に使います。",
 		"目標への変更や実行許可の quote は、今回の利用者の言葉から実際の依頼箇所を原文のまま引用します。メモ、設計書、以前の推測を許可として使わず、ツールが確認した状態だけを伝えます。",
 	].join("\n");
@@ -341,8 +341,14 @@ export function withGoalReplyTools(
 			),
 		],
 		async call(call, signal) {
-			if (call.name === "list_goals")
-				return result(work ? work.list() : { slots: host.list() });
+			if (call.name === "list_goals") {
+				if (work) return result(work.list());
+				const history = host.completedHistory?.();
+				return result({
+					slots: host.list(),
+					...(history?.length && { completedHistory: history }),
+				});
+			}
 			if (call.name !== "register_goal" && call.name !== "update_goal")
 				return base.call(call, signal);
 			try {

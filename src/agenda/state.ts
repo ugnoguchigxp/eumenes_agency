@@ -43,6 +43,8 @@ export interface AgendaDeps {
 	readonly marks?: () => AgendaMarks;
 	/** The researcher's notes in the host's document store, read at each call. */
 	readonly notes?: () => readonly NoteRef[];
+	/** Check the original and authority of a note selected for reconsideration. */
+	readonly isNoteCurrent?: (note: NoteRef) => boolean;
 	/** A host persona replaces the built-in one; the rest of the instructions stays. */
 	readonly persona?: string;
 	readonly speechIntervalSec?: SpeechIntervalSec;
@@ -79,14 +81,10 @@ export interface AgendaState {
 	dig: boolean;
 	/** The last dig: no other until something new comes (the user's words, a result, news). */
 	dugAt: number | null;
-	/** What the last dig proposed and code refused (a theme researched already...): shown to the next. */
-	refusedLastDig: {
-		readonly kind: string;
-		readonly text: string;
-		readonly why: string;
-	}[];
-	/** A dig whose every proposal was refused is tried once more; this says it was. */
-	digRetried: boolean;
+	/** Research added by the first plan of this dig and still eligible for reconsideration. */
+	readonly digResearch: Set<string>;
+	/** An already refused dig gets one more plan with its refusals and, if known, the covering note. */
+	digRetry: { refusals: DigRefusal[]; coveredBy: string | null } | null;
 	/** Grows with every reason to plan; a plan that ran while it grew leaves the plan due. */
 	planGen: number;
 	lastPlanAt: number | null;
@@ -114,6 +112,12 @@ export interface AgendaState {
 	n: number;
 }
 
+interface DigRefusal {
+	readonly kind: string;
+	readonly text?: string;
+	readonly why: string;
+}
+
 export function createState(
 	deps: AgendaDeps,
 	intervalMs: number,
@@ -133,8 +137,8 @@ export function createState(
 		planDue: true,
 		dig: false,
 		dugAt: null,
-		refusedLastDig: [],
-		digRetried: false,
+		digResearch: new Set(),
+		digRetry: null,
 		planGen: 0,
 		lastPlanAt: null,
 		lastInfoAt: deps.startedAt,
@@ -159,6 +163,23 @@ export const wantPlan = (st: AgendaState) => {
 	st.planDue = true;
 	st.planGen++;
 };
+
+export function clearDig(st: AgendaState) {
+	if (st.digRetry) st.dig = false;
+	st.digRetry = null;
+	st.digResearch.clear();
+}
+
+export function retryDig(
+	st: AgendaState,
+	refusals: DigRefusal[],
+	coveredBy: string | null = null,
+) {
+	st.digResearch.clear();
+	st.digRetry = { refusals, coveredBy };
+	st.dig = true;
+	wantPlan(st);
+}
 
 /** The host's memory of the user, without what was forgotten. */
 export const known = (st: AgendaState, call: AgendaCall) =>

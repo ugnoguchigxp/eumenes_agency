@@ -73,7 +73,6 @@ export function planSystem(persona: string = defaultPersona): string {
 		"【掘り下げる】",
 		"- nothingToSay が true のときは、話すことが尽きています。",
 		"  - 会話の最中（conversation の終わりに数分以内の相手の言葉がある）なら、いま相手が話している話題を掘り下げます。会話に出てきた人・もの・できごと（名前の出た人物の来歴、話に出た会社や製品の歴史や今の動き、比べると面白い相手、など）で、まだ notes・researchedBefore・researching にないものを一つ選び、research を必ず一件足します（refs にその言葉の id）。あわせて、その話題につながる ask を一件と、その話題についてのあなたの考えや知っていることの talk（メモがなくてよい。refs にその言葉の id）を一件足します。別の話題は足しません。",
-		"  - refusedLastDig があれば、前の掘り下げの案と、断られた理由です（same_theme は同じテーマの調べものがもうある、など）。research が断られていたら、今回は research を足さず、talk（調べたメモのまだ話していない点や、あなたの考え・知っていること）か ask を必ず足します。",
 		"  - 会話がないときは、相手の関心（user.memory の好きなもの・気にしていること、user.goals、user.plans）から一つを選び、notes・researchedBefore・researching にない観点を掘り下げる research を一件足します（refs にその関心の memory:<id> か goal:<ref> か plan:<ref>）。同じ関心を続けて掘ってかまいません。新しい観点なら、その分くわしくなります。その関心について相手に聞く ask も一件足せます。",
 		"  - quiet.speechForSec があるときは、相手に話しかけない時間です（寝ている、出かけている、集中しているなど）。話しかけは止まっていても仕事は続けます。会話の最中でも、相手の関心か、最後に話していた話題を掘り下げる research を一件足し、相手が戻ったときに話せるよう準備します（ask・talk は、戻ってから話す時に足します）。",
 		"- 会話がなく、掘り下げられる関心もない（関心がまだ分からない、主な観点を調べ尽くした）ときだけ、何も足しません。",
@@ -89,6 +88,21 @@ export function planSystem(persona: string = defaultPersona): string {
 		"",
 		dataRule,
 		"出力は指定された JSON だけです。足すものも外すものもなければ、空の配列にします。",
+	].join("\n");
+}
+
+/** Reconsider a refused dig with the material on hand. */
+export function reconsiderSystem(persona: string = defaultPersona): string {
+	return [
+		persona,
+		"この呼び出しは「計画」です。refusedLastDig にある案の代わりに、今の会話に役立つことを一度だけ検討します。",
+		"coveredBy は重複判定の根拠になったメモです。conversation と notes を照合し、相手の次の判断に役立つ、まだ伝えていない確かな点があれば talk を一つ足します。text に役立つ結論を書き、refs にそのメモの id を一つ入れます。",
+		"メモを指定できないときは会話で分かった材料を使い、根拠にした本人発言の id を refs に入れます。調査結果を推測しません。",
+		"ask は、本人の答えが次の行動に不可欠で、会話・記憶・メモのどこにも答えがない場合だけです。refs にその必要性が分かる会話や記憶の id を入れます。会話を続けるだけの質問や、分かっている結論を伝える前の確認は控えます。",
+		"相手が断った題材、user.doNotRaise の題材、既に伝えた点、時期が過ぎた話題は見送ります。根拠を一緒に示せる行動がなければ、add は空にします。",
+		"add は高々一件です。research は足しません。topic と focus は話題の短い名前、value は 1 から 5、reason は選んだ理由です。既に一覧にある案を変える必要がなければ drop は空にします。",
+		dataRule,
+		"出力は指定された JSON だけです。",
 	].join("\n");
 }
 
@@ -320,9 +334,10 @@ export interface PlanInput {
 	/** What the last dig proposed and code refused, and why. */
 	readonly refusedLastDig?: readonly {
 		readonly kind: string;
-		readonly text: string;
+		readonly text?: string;
 		readonly why: string;
 	}[];
+	readonly coveringNoteId?: string | null;
 }
 
 /** The toolchains the reply's find_toolchain calls found (newest last, each once). */
@@ -360,6 +375,17 @@ const toolchainsFound = (said: readonly Said[]) => {
 /** How many recent words and notes the plan sees. */
 const PLAN_SAID = 20;
 const PLAN_NOTES = 12;
+
+/** Use one of the existing slots for the note that made the last proposal redundant. */
+export function planNotes(notes: readonly NoteRef[], coveringId?: string) {
+	return [...notes]
+		.sort(
+			(a, b) =>
+				Number(b.id === coveringId) - Number(a.id === coveringId) ||
+				b.at - a.at,
+		)
+		.slice(0, PLAN_NOTES);
+}
 
 /**
  * The plan's data, from what holds still to what moves: the user's memory and notes, the words
@@ -430,10 +456,8 @@ export function planData(input: PlanInput): string {
 					})),
 				}
 			: {}),
-		notes: [...input.notes]
-			.sort((a, b) => b.at - a.at)
-			.slice(0, PLAN_NOTES)
-			.map((n) => ({
+		notes: planNotes(input.notes, input.coveringNoteId ?? undefined).map(
+			(n) => ({
 				id: `note:${n.id}`,
 				title: n.title,
 				summary: n.summary,
@@ -441,10 +465,14 @@ export function planData(input: PlanInput): string {
 				talkedAbout: input.items.some(
 					(i) => i.kind === "talk" && i.noteId === n.id && i.status === "done",
 				),
-			})),
+			}),
+		),
 		...(input.nothingToSay ? { nothingToSay: true } : {}),
 		...(input.refusedLastDig?.length
 			? { refusedLastDig: input.refusedLastDig }
+			: {}),
+		...(input.coveringNoteId
+			? { coveredBy: `note:${input.coveringNoteId}` }
 			: {}),
 		quiet: {
 			speechForSec:
