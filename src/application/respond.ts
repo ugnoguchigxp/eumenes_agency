@@ -201,7 +201,7 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 			input.emotion,
 			(text) => {
 				spoken.push(text);
-				input.onDelta(text);
+				if (!tools.formatReports) input.onDelta(text);
 			},
 			(emoji) => {
 				if (emotion === undefined && isEmotion(emoji)) emotion = emoji;
@@ -307,9 +307,15 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 	}
 
 	tools.assertCurrent?.();
+	const draft = spoken.join("").trim();
+	const text =
+		reportRefs?.length && tools.formatReports
+			? tools.formatReports(reportRefs, draft)
+			: draft;
+	if (text && tools.formatReports) input.onDelta(text);
 	return {
 		...(reportRefs?.length ? { reportRefs } : {}),
-		text: spoken.join("").trim(),
+		text,
 		...(emotion === undefined ? {} : { emotion }),
 		ended,
 		calls,

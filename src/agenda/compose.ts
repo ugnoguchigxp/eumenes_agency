@@ -4,6 +4,7 @@
  * says nothing that went stale meanwhile.
  */
 import { sameResult, resultRef } from "./evidence.ts";
+import { developmentReportText } from "./development-report.ts";
 import { callModel } from "../application/model-call.ts";
 import {
 	composeSchema,
@@ -74,6 +75,37 @@ export async function compose(
 			record("compose", now, null, false, "applied"),
 			null,
 		);
+	}
+	const development =
+		item.report &&
+		note?.development &&
+		sameResult(item.report, resultRef(item.report.requestId, note))
+			? note.development
+			: undefined;
+	if (
+		(development || item.developmentReview) &&
+		!host().busy &&
+		!speechQuiet(st, now) &&
+		!st.stopped
+	) {
+		return done(null, [], record("compose", now, null, true, "applied"), {
+			id: nextId(st, "t"),
+			kind: "speak",
+			itemId: item.id,
+			itemKind: "talk",
+			utterance:
+				development && note
+					? developmentReportText({ ...note, development })
+					: item.text,
+			emotion: null,
+			noteId: note?.id ?? null,
+			...(item.report ? { reportRefs: [{ ...item.report }] } : {}),
+			...(item.developmentReview
+				? { developmentReview: item.developmentReview }
+				: {}),
+			refs: [...item.refs],
+			at: now,
+		});
 	}
 	const forCall = {
 		purpose: "compose" as const,

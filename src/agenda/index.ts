@@ -1,4 +1,8 @@
 export * from "./contracts.ts";
+export {
+	developmentReportText,
+	formatDevelopmentReports,
+} from "./development-report.ts";
 export { wordsSinceAsked } from "./asked.ts";
 export {
 	decideGoalStep,

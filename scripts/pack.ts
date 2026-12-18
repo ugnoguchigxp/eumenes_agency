@@ -65,6 +65,8 @@ export const requiredExports = [
 
 /** Names a host needs from `eumenes-agency/agenda` (the agenda agent, spec 2026-11-08). */
 export const requiredAgendaExports = [
+	"developmentReportSchema",
+	"developmentReportText",
 	"createAgendaAgent",
 	"agendaSnapshotSchema",
 	"AGENDA_SNAPSHOT_VERSION",

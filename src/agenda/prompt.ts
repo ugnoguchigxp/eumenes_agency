@@ -536,7 +536,13 @@ export function composeData(input: ComposeInput): string {
 				: {}),
 		},
 		note: input.note
-			? { title: input.note.title, summary: input.note.summary }
+			? {
+					title: input.note.title,
+					summary: input.note.summary,
+					...(input.note.development
+						? { development: input.note.development }
+						: {}),
+				}
 			: null,
 		...(input.quietEndedSecAgo !== null && input.quietEndedSecAgo < 3600
 			? { quiet: { endedSecAgo: input.quietEndedSecAgo } }

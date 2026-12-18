@@ -112,6 +112,8 @@ export interface ReplyPort {
 export interface ToolPort {
 	/** Only results visible in this reply may be attached to a terminal report. */
 	readonly pendingReports?: readonly ReportRef[];
+	/** Compose the report text from the current saved results before emitting a terminal reply. */
+	readonly formatReports?: (refs: readonly ReportRef[], text: string) => string;
 	/** Stop before another model/tool call or adoption if the supplied evidence was withdrawn. */
 	readonly assertCurrent?: () => void;
 	readonly tools: readonly ToolDefinition[];

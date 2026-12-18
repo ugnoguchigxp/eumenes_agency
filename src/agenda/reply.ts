@@ -649,7 +649,12 @@ export function agendaReplyState(input: AgendaReplyInput, preview = false) {
 								n.at <= input.now &&
 								!welcomed.has(`note:${n.id}`),
 						)
-						.map((n) => ({ id: n.id, title: n.title, summary: n.summary })),
+						.map((n) => ({
+							id: n.id,
+							title: n.title,
+							summary: n.summary,
+							...(n.development ? { development: n.development } : {}),
+						})),
 					note: "finishedMeanwhile のメモは、相手がいない間に完成している（調べ中ではない）。今の日付は now のとおり。",
 				}
 			: null;
@@ -691,6 +696,16 @@ export function agendaReplyState(input: AgendaReplyInput, preview = false) {
 	);
 	const state = {
 		...(reports.length ? { pendingReports: reports } : {}),
+		...(reports.length
+			? {
+					developmentReports: reports.flatMap((ref) => {
+						const note = visible.find((n) => ref.resultRef === "note:" + n.id);
+						return note?.development
+							? [{ ref, title: note.title, development: note.development }]
+							: [];
+					}),
+				}
+			: {}),
 		...(away ? { whileAway: away } : {}),
 		now: input.clock,
 		...(ask ? { askIfFits: ask.text } : {}),
@@ -723,6 +738,7 @@ export function agendaReplyState(input: AgendaReplyInput, preview = false) {
 			id: n.id,
 			title: n.title,
 			summary: n.summary,
+			...(n.development ? { development: n.development } : {}),
 			madeMinutesAgo: Math.max(0, Math.round((input.now - n.at) / 60_000)),
 		})),
 		researching: view.researching

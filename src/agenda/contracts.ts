@@ -144,6 +144,9 @@ export interface AgendaItem {
 	question?: string | null;
 	/** `delegatedTo`: the assignee's latest one-line progress (null: none). */
 	progress?: string | null;
+	progressNotice?: string;
+	progressFor?: string;
+	developmentReview?: string;
 	/** `research`: the note it became. */
 	resultNoteId?: string | null;
 	/** Why the utterance was last declined, and when (the plan learns from it). */
@@ -197,6 +200,9 @@ export const agendaSnapshotSchema = z.strictObject({
 				delegatedTo: z.string().optional(),
 				question: z.string().nullable().optional(),
 				progress: z.string().nullable().optional(),
+				progressNotice: z.string().optional(),
+				progressFor: z.string().optional(),
+				developmentReview: z.string().optional(),
 				// Read snapshots made before the 0.1.19-compatible encoding.
 				away: returnSummarySchema.optional(),
 			}),
@@ -312,6 +318,25 @@ export interface AgendaMarks {
 }
 
 /** A note the researcher wrote (a Markdown document in the host's store), cited `note:<id>`. */
+export const developmentReportSchema = z.strictObject({
+	version: z.literal(1),
+	work: z.string().trim().min(1).max(600),
+	targetRevision: z.string().min(1).max(160).nullable(),
+	checks: z
+		.array(
+			z.strictObject({
+				scope: z.string().trim().min(1).max(160),
+				status: z.enum(["passed", "failed", "not_run", "unknown"]),
+				source: z.enum(["observed", "assignee", "unavailable"]),
+				evidenceRefs: z.array(z.string().min(1).max(160)).max(8),
+			}),
+		)
+		.min(1)
+		.max(8),
+	remaining: z.array(z.string().trim().min(1).max(240)).max(8),
+});
+export type DevelopmentReport = z.infer<typeof developmentReportSchema>;
+
 export interface NoteRef {
 	readonly revision?: string;
 	readonly id: string;
@@ -319,6 +344,7 @@ export interface NoteRef {
 	readonly summary: string;
 	readonly at: number;
 	readonly refs: readonly string[];
+	readonly development?: DevelopmentReport;
 }
 
 /** The user's wish for quiet: speech only, or everything (research and planning too). */
@@ -345,6 +371,7 @@ export type AgendaTicket =
 			readonly id: string;
 			readonly kind: "speak";
 			readonly reportRefs?: readonly ReportRef[];
+			readonly developmentReview?: string;
 			readonly itemId: string;
 			readonly itemKind: "ask" | "talk";
 			readonly utterance: string;

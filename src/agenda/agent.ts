@@ -124,6 +124,12 @@ export interface AgendaAgent {
 	/** Offer an already verified discovery to this conversation's writer. It
 	 * has no private payload and never becomes a promise or a research order. */
 	offerFinding(refs: readonly string[], at: number): string | null;
+	offerDevelopmentReview(
+		id: string,
+		text: string,
+		refs: readonly string[],
+		at: number,
+	): boolean;
 	/**
 	 * The question the reply to the user's latest words may end with (null: none now). In a
 	 * conversation this is how the agent asks; if the reply ends in a question, the item is asked.
@@ -167,6 +173,7 @@ export interface AgendaAgent {
 		at: number;
 		progress: string | null;
 		question: string | null;
+		notice?: { version: string; text: string };
 	}): void;
 	/** The user called an assignment off: it is dropped, no failure is told. */
 	assignmentEnded(r: { itemId: string; at: number; status: "dropped" }): void;
@@ -283,8 +290,19 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 	/** The assignee's question and progress end with the assignment; so does the line asking it. */
 	const closeAssignment = (item: AgendaItem) => {
 		if (item.question) dropQuestionLine(item, item.question);
+		dropProgressLine(item, item.endedAt ?? item.createdAt);
 		delete item.question;
 		delete item.progress;
+	};
+	const dropProgressLine = (item: AgendaItem, at: number) => {
+		for (const i of st.items)
+			if (
+				i.progressFor === item.id &&
+				(i.status === "open" || i.status === "doing")
+			) {
+				i.status = "dropped";
+				i.endedAt = at;
+			}
 	};
 	/** The line that would ask the assignee's question is not said once the question is gone. */
 	const dropQuestionLine = (item: AgendaItem, question: string) => {
@@ -628,6 +646,31 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			});
 			st.items.push(item);
 			return item.id;
+		},
+		offerDevelopmentReview(id, text, refs, at) {
+			if (
+				st.stopped ||
+				!available(refs) ||
+				st.items.some(
+					(item) =>
+						item.developmentReview === id &&
+						(item.status === "open" || item.status === "doing"),
+				)
+			)
+				return false;
+			const item = makeItem(st, {
+				kind: "talk",
+				text,
+				refs: [...refs],
+				createdAt: at,
+				reason: "開発成果の利用者確認",
+				value: 4,
+				promised: true,
+			});
+			item.developmentReview = id;
+			st.items.push(item);
+			infoChanged(at);
+			return true;
 		},
 		observe(s) {
 			if (st.forgotten.has(s.id))
@@ -995,6 +1038,25 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			item.progress = r.progress;
 			const before = item.question ?? null;
 			item.question = r.question;
+			if (r.question !== null) dropProgressLine(item, r.at);
+			if (r.notice && !r.question && r.notice.version !== item.progressNotice) {
+				item.progressNotice = r.notice.version;
+				dropProgressLine(item, r.at);
+				const update = makeItem(st, {
+					kind: "talk",
+					text: r.notice.text,
+					refs: [...t.refs],
+					value: 4,
+					reason:
+						"作業の進捗。次の判断に役立つ変化なら伝え、受付や作業開始の言い直しなら見送る。",
+					requested: false,
+					promised: false,
+					createdAt: r.at,
+				});
+				update.progressFor = item.id;
+				st.items.push(update);
+				infoChanged(r.at);
+			}
 			if (before !== null && before !== r.question)
 				dropQuestionLine(item, before);
 			// A new question is asked of the user by the agent itself (not only if a reply happens
@@ -1321,6 +1383,11 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 						: {}),
 					...(i.question !== undefined ? { question: i.question } : {}),
 					...(i.progress !== undefined ? { progress: i.progress } : {}),
+					...(i.progressNotice ? { progressNotice: i.progressNotice } : {}),
+					...(i.progressFor ? { progressFor: i.progressFor } : {}),
+					...(i.developmentReview
+						? { developmentReview: i.developmentReview }
+						: {}),
 				})),
 		}),
 	};
@@ -1388,6 +1455,11 @@ function restore(st: AgendaState, given: AgendaSnapshot): void {
 			...(x.delegatedTo !== undefined ? { delegatedTo: x.delegatedTo } : {}),
 			...(x.question !== undefined ? { question: x.question } : {}),
 			...(x.progress !== undefined ? { progress: x.progress } : {}),
+			...(x.progressNotice ? { progressNotice: x.progressNotice } : {}),
+			...(x.progressFor ? { progressFor: x.progressFor } : {}),
+			...(x.developmentReview
+				? { developmentReview: x.developmentReview }
+				: {}),
 			...(away ? { away } : {}),
 		});
 	}

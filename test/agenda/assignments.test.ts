@@ -375,6 +375,63 @@ test("a finished assignment becomes done with its note, and the agent reports it
 	]);
 });
 
+test("development reports retain the verification sentence used in a different report", async () => {
+	const { agent } = setup();
+	agent.observe({
+		id: "r0",
+		who: "reply",
+		text: "検索欄を追加しました。テストは未実行（担当の報告）。",
+		at: 1,
+	});
+	assign(agent);
+	const work = research((await agent.step(2, idle, sig())).tickets)[0]!;
+	const note: NoteRef = {
+		id: "dev-note",
+		title: "開発結果",
+		summary: "補足です。".repeat(60),
+		at: 10_000,
+		refs: [],
+		development: {
+			version: 1,
+			work: "背景色の設定を追加しました。",
+			targetRevision: null,
+			checks: [
+				{
+					scope: "テスト",
+					status: "not_run",
+					source: "assignee",
+					evidenceRefs: ["execution"],
+				},
+			],
+			remaining: [],
+		},
+	};
+	noteStore.push(note);
+	agent.researchReturned({
+		ticketId: work.id,
+		at: 10_000,
+		status: "succeeded",
+		note,
+	});
+	const lines = (await agent.step(100_000, idle, sig())).tickets.filter(
+		(ticket) => ticket.kind === "speak",
+	);
+	expect(lines).toHaveLength(1);
+	expect(lines[0]?.utterance).toBe(
+		"背景色の設定を追加しました。テストは未実行（担当の報告）。",
+	);
+	agent.recordDelivery({
+		ticketId: lines[0]!.id,
+		at: 100_000,
+		status: "succeeded",
+	});
+	expect(
+		(await agent.step(200_000, idle, sig())).tickets.filter(
+			(ticket) => ticket.kind === "speak",
+		),
+	).toHaveLength(0);
+});
+
 test("a failed assignment is told as a failure", async () => {
 	const { agent } = setup();
 	const { item } = assign(agent, "背景色を変える");
