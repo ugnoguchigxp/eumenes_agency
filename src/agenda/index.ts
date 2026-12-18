@@ -43,7 +43,10 @@ export {
 } from "./extract.ts";
 export {
 	createAgendaReplyTools,
+	currentReports,
 	agendaReplyMessages,
+	agendaReplyState,
+	type AgendaReplyInput,
 	agendaReplySystem,
 	dropRepeatedSentences,
 	notesMentioned,
@@ -71,3 +74,18 @@ export {
 	type AgendaRecordsWriter,
 	type AgendaWriter,
 } from "./host.ts";
+export {
+	decideDiscovery,
+	checkedDiscovery,
+	discoverySchema,
+	sameDiscoveryTarget,
+	type DiscoveryTarget,
+	type DiscoveryPlan,
+	type DiscoveryContext,
+} from "./discovery.ts";
+export {
+	settleInterests,
+	independentRefs,
+	type ObsInfo,
+} from "../domains/agency/settle-interests.ts";
+export type { Interest, InterestOp } from "../contracts/interest.ts";

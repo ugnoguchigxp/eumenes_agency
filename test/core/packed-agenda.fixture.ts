@@ -91,7 +91,8 @@ assert.deepEqual(
 	),
 	{ status: "chosen", step: proposed },
 );
-assert.equal(goalMigrations.at(-1)?.id, "agency-goals/0006-read-policies");
+assert.equal(goalMigrations.at(-2)?.id, "agency-goals/0006-read-policies");
+assert.equal(goalMigrations.at(-1)?.id, "agency-goals/0007-slot-history");
 const memoryModel: Complete = async () => ({
 	raw: JSON.stringify({
 		proposal: {

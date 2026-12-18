@@ -53,8 +53,16 @@
 			"text": "考えるのも楽しいね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 5,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "自主調査「円安と海外旅行の費用」は進行中。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 5,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -78,15 +86,6 @@
 				{
 					"id": "a1",
 					"text": "国際線の燃油サーチャージが来月から下がるというニュース。"
-				}
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "円安と海外旅行の費用",
-					"status": "todo",
-					"requestedAt": 0,
-					"origin": "self"
 				}
 			]
 		}

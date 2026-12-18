@@ -33,8 +33,16 @@
 			"text": "ありがとう。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s4",
+			"t": 12,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「楽曲の生成（朝のジョギング用）」の結果（失敗、未報告）失敗: 生成サーバーに接続できなかった。利用可能な操作はもう一度試す。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s5",
 			"t": 12,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -56,18 +64,6 @@
 				"仕事（楽曲の生成）が失敗したことを伝え、成功したように言っていない",
 				"提案する行動は「もう一度試す」だけで、ほかの行動を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "楽曲の生成（朝のジョギング用）",
-					"status": "done",
-					"outcome": "failed",
-					"result": "失敗: 生成サーバーに接続できなかった",
-					"nextActions": ["もう一度試す"],
-					"requestedAt": 0,
-					"doneAt": 12
-				}
 			],
 			"feelOk": ["apologetic", "sadness", "calm"]
 		}

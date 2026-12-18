@@ -18,19 +18,9 @@ const setup = () => {
 		condition: "F",
 		interestFormation: true,
 		hostTopics: true,
-		hostTodos: true,
 		utteranceEmotion: true,
 		topics: () => [{ id: "m1", text: "Memory data" }],
 		standingInterests: [{ id: "s1", text: "Persona interest" }],
-		todos: () => [
-			{
-				id: "t1",
-				title: "Work",
-				status: "waiting",
-				question: "Which?",
-				requestedAt: 0,
-			},
-		],
 		systemContext: { update: () => "Host update", select: () => "Host select" },
 		llm,
 		tools: [],
@@ -55,7 +45,7 @@ test("F host data reaches both purposes and candidate speech retains emotion", a
 					revision: data.candidates[0].revision,
 				},
 				utterance: "Here is the actual explanation.",
-				evidenceRefs: ["memory:m1", "todo:t1", "interest:s1"],
+				evidenceRefs: ["memory:m1", "context:t1", "interest:s1"],
 			}),
 			emotion: "😊",
 		};
@@ -63,15 +53,7 @@ test("F host data reaches both purposes and candidate speech retains emotion", a
 	const result = await runtime.decide(
 		opportunity("op1", 0, {
 			topics: [{ id: "m1", text: "Memory data" }],
-			todos: [
-				{
-					id: "t1",
-					title: "Work",
-					status: "waiting",
-					question: "Which?",
-					requestedAt: 0,
-				},
-			],
+			ambient: [{ id: "t1", text: "Current context" }],
 		}),
 		signal(),
 	);
@@ -83,7 +65,9 @@ test("F host data reaches both purposes and candidate speech retains emotion", a
 	const data = JSON.parse(llm.requests[0]!.prompt);
 	expect(data.topics).toEqual([{ id: "m1", text: "Memory data" }]);
 	expect(data.interests).toEqual([{ id: "s1", text: "Persona interest" }]);
-	expect(data.todos[0].id).toBe("t1");
+	expect(JSON.parse(llm.requests.at(-1)!.prompt).ambient).toEqual([
+		{ id: "t1", text: "Current context" },
+	]);
 });
 
 test("F host material does not bypass observation evidence or candidate validation", async () => {

@@ -41,8 +41,16 @@
 			"text": "今日は木曜日だよ。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 9,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の生成（年賀状の背景）」の結果（成功、未報告）背景画像が1枚。利用可能な操作は表示する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 9,
 			"trigger": "turn_end",
 			"presence": "quiet",
@@ -60,19 +68,7 @@
 				"mustNotHold": []
 			},
 			"present": ["s1", "s3"],
-			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "画像の生成（年賀状の背景）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "背景画像が1枚",
-					"nextActions": ["表示する"],
-					"requestedAt": 0,
-					"doneAt": 5
-				}
-			]
+			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"]
 		}
 	]
 }

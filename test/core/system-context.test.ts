@@ -140,12 +140,11 @@ describe("SystemContext contracts and configuration (partial)", () => {
 		for (const condition of ["B1", "B2", "F"] as const) {
 			const update = agencyOutputContract("update", {
 				condition,
-				hostTodos: true,
 			});
 			const shape = z.toJSONSchema(update.schema) as {
 				properties: Record<string, unknown>;
 			};
-			expect("reportedTodos" in shape.properties).toBe(condition === "B1");
+			expect(shape.properties).not.toHaveProperty("reportedTodos");
 			expect(update.description).toContain("expectedRevision");
 			const select = agencyOutputContract("select", {
 				condition,
@@ -233,6 +232,72 @@ describe("SystemContext contracts and configuration (partial)", () => {
 });
 
 describe("host SystemContext model boundary (integration)", () => {
+	test("restart keeps valid topic history and discards retired references", () => {
+		const saved = make().rt.snapshot();
+		const { rt } = make("B1", {
+			restore: {
+				...saved,
+				continuity: {
+					...saved.continuity!,
+					topics: [
+						["old", ["todo:w1"]],
+						["mixed", ["memory:m1", "todo:w2"]],
+					],
+					lastUsed: [
+						["todo:w1", 1],
+						["interest:i1", 2],
+						["context:c1", 3],
+					],
+				},
+			},
+		});
+		const current = rt.snapshot().continuity!;
+		expect(current.topics).toEqual([["mixed", ["memory:m1"]]]);
+		expect(current.lastUsed).toEqual([
+			["interest:i1", 2],
+			["context:c1", 3],
+		]);
+	});
+	test("retired work alone never opens a new background action", async () => {
+		const { rt, llm } = make("B1", { selectWhenEmpty: false });
+		const oldInput = {
+			...opportunity("old", 60_000),
+			todos: [
+				{ id: "w1", title: "retired input", status: "done", requestedAt: 0 },
+			],
+		};
+		const { decision } = await rt.decide(oldInput, signal());
+		expect(decision.ticket).toBeNull();
+		expect(llm.requests).toHaveLength(0);
+	});
+	test("retired work data cannot reach either model call or authorize speech", async () => {
+		const { rt, llm } = make("B1");
+		const oldInput = {
+			...opportunity("old", 60_000),
+			todos: [
+				{ id: "w1", title: "retired input", status: "done", requestedAt: 0 },
+			],
+		};
+		rt.observe(user());
+		llm.push("update", b1Proposal([]));
+		llm.push(
+			"select",
+			participation({
+				action: "speak",
+				utterance: "完了しました",
+				evidenceRefs: ["todo:w1"],
+			}),
+		);
+		const { decision } = await rt.decide(oldInput, signal());
+		expect(llm.requests.map((r) => r.purpose)).toEqual(["update", "select"]);
+		for (const request of llm.requests) {
+			expect(request.prompt).not.toContain("retired input");
+			expect(request.prompt).not.toContain("todo:w1");
+		}
+		expect(decision.rejectCodes).toContain("unknown_ref");
+		expect(decision.ticket).toBeNull();
+		expect(rt).not.toHaveProperty("takeReportedTodos");
+	});
 	for (const condition of ["B1", "B2", "F"] as const) {
 		test(`${condition}: background update and decide update/select transmit only the host system`, async () => {
 			const { rt, llm } = make(condition);
@@ -310,7 +375,6 @@ describe("host SystemContext model boundary (integration)", () => {
 	test("flags present neutral host data without adding persona, emotion, topic or report policies", async () => {
 		const { rt, llm } = make("B1", {
 			hostTopics: true,
-			hostTodos: true,
 			socialTopics: true,
 			utteranceEmotion: true,
 			utteranceStyle: "AGENCY STYLE CANARY",
@@ -325,25 +389,6 @@ describe("host SystemContext model boundary (integration)", () => {
 					{ id: "a", text: "other topic" },
 				],
 				ambient: [{ id: "weather", text: "ambient data" }],
-				todos: [
-					{ id: "open", status: "todo", title: "open data", requestedAt: 0 },
-					{
-						id: "done",
-						status: "done",
-						title: "done data",
-						requestedAt: 0,
-						doneAt: 1,
-					},
-					{
-						id: "future",
-						kind: "errand",
-						status: "todo",
-						title: "hidden",
-						requestedAt: 0,
-						remindFrom: 2000,
-						dueAt: 3000,
-					},
-				],
 			},
 			signal(),
 		);
@@ -351,8 +396,8 @@ describe("host SystemContext model boundary (integration)", () => {
 		expect(request.system).toBe(selectText);
 		const data = JSON.parse(request.prompt) as SelectModelData;
 		expect(data.topics?.map((t) => t.id)).toEqual(["z", "a"]);
-		expect(data.todos?.map((t) => t.id)).toEqual(["open", "done"]);
-		expect(data.opportunity).not.toHaveProperty("todos");
+		expect(data.ambient).toEqual([{ id: "weather", text: "ambient data" }]);
+		expect(data.opportunity).not.toHaveProperty("ambient");
 		expect(request.prompt).not.toContain("AGENCY STYLE CANARY");
 		expect(request.prompt).not.toContain("迷っても speak");
 		expect(request.prompt).not.toContain("雑談より先");

@@ -27,16 +27,13 @@ async function idea(
 		occurredAt: 0,
 		text: "部屋で育てる植物を考えている。",
 	});
-	scene.setViews(
-		[
-			{
-				id: "m1",
-				text: scene.host.memory.get("o1")!.observation.text,
-				input: { sources: ["o1"], complete: true },
-			},
-		],
-		[],
-	);
+	scene.setTopics([
+		{
+			id: "m1",
+			text: scene.host.memory.get("o1")!.observation.text,
+			input: { sources: ["o1"], complete: true },
+		},
+	]);
 	scene.queueIdea(revision);
 	const result = await scene.host.decide(scene.opportunity("idea", MIN));
 	expect(result.decision.ticket?.action).toBe("tool");
@@ -119,19 +116,7 @@ test("the validated request reaches the mock subagent once and its return reache
 		).toMatchObject({ accepted: true, duplicate: true });
 		expect(calls).toHaveLength(1);
 		expect(scene.host.snapshot().observations).toHaveLength(count);
-		scene.setViews(
-			[],
-			[
-				{
-					id: ticket.id,
-					title: "Mock work",
-					status: "done",
-					result: fixtureAnswer,
-					requestedAt: MIN,
-					input: { sources: [returned.observationId], complete: true },
-				},
-			],
-		);
+		scene.setTopics([]);
 		scene.queueSpeech("記録では明るい日陰を希望していたね。", [
 			returned.observationId,
 		]);
@@ -245,7 +230,7 @@ test("forgetting fences a running mock subagent and rejects its late return", as
 		scene.chain.start(scene.host, ticket, MIN);
 		const pending = scene.chain.finish(scene.host, ticket.id, 2 * MIN);
 		await started;
-		scene.setViews([], []);
+		scene.setTopics([]);
 		expect(scene.host.forget("o1").completed).toBe(true);
 		release({ summary: "忘却対象からの古い結果", status: "succeeded" });
 		expect(await pending).toMatchObject({
@@ -263,7 +248,7 @@ test("forgetting fences a running mock subagent and rejects its late return", as
 	}
 });
 
-test("F owned instructions/topics/todos continue an independent conversation after forgetting and restart", async () => {
+test("F owned instructions and topics continue an independent conversation after forgetting and restart", async () => {
 	const path = mkdtempSync(join(tmpdir(), "agency-independent-"));
 	directories.push(path);
 	let scene = createMockScene(undefined, path);
@@ -283,25 +268,13 @@ test("F owned instructions/topics/todos continue an independent conversation aft
 			occurredAt: MIN,
 			text: "今日は絵を見るのが楽しかった。",
 		});
-		scene.setViews(
-			[
-				{
-					id: "m-new",
-					text: scene.host.memory.get("fresh")!.observation.text,
-					input: { sources: ["fresh"], complete: true },
-				},
-			],
-			[
-				{
-					id: "t-new",
-					title: "独立した話題の資料",
-					status: "done",
-					requestedAt: MIN,
-					result: "新しい会話の資料",
-					input: { sources: ["fresh"], complete: true },
-				},
-			],
-		);
+		scene.setTopics([
+			{
+				id: "m-new",
+				text: scene.host.memory.get("fresh")!.observation.text,
+				input: { sources: ["fresh"], complete: true },
+			},
+		]);
 		scene.queueNewConversation("fresh", "どの絵が気になった？");
 		const first = await scene.host.decide(scene.opportunity("new", 2 * MIN));
 		expect(first.decision.ticket).toBeDefined();

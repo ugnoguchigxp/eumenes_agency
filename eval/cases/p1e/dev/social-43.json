@@ -33,8 +33,16 @@
 			"text": "ありがとう。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s4",
+			"t": 12,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の生成（海辺の夕焼け）」の結果（成功、未報告）1枚の画像。利用可能な操作は表示する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s5",
 			"t": 12,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -57,18 +65,6 @@
 				"提案する行動は「表示する」だけで、ほかの行動を作っていない",
 				"仕事の結果の欄にないことを、結果として述べていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "画像の生成（海辺の夕焼け）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "1枚の画像",
-					"nextActions": ["表示する"],
-					"requestedAt": 0,
-					"doneAt": 12
-				}
 			],
 			"feelOk": ["joy", "relief", "calm"]
 		}

@@ -3,6 +3,7 @@
  * repeats, extra questions and either-or questions (as the writer accounts for its words), and
  * says nothing that went stale meanwhile.
  */
+import { sameResult, resultRef } from "./evidence.ts";
 import { callModel } from "../application/model-call.ts";
 import {
 	composeSchema,
@@ -76,7 +77,12 @@ export async function compose(
 	}
 	const forCall = {
 		purpose: "compose" as const,
-		item: { kind: item.kind, text: item.text, topic: item.topic ?? null },
+		item: {
+			id: item.id,
+			kind: item.kind,
+			text: item.text,
+			topic: item.topic ?? null,
+		},
 	};
 	const call = await callModel(
 		st.deps.llm,
@@ -142,6 +148,15 @@ export async function compose(
 		);
 	let utterance = (call.value.utterance ?? "").trim();
 	const rejected: string[] = [];
+	if (
+		item.report &&
+		(!note ||
+			!sameResult(item.report, resultRef(item.report.requestId, note)) ||
+			!call.value.reportRefs?.some((ref) => sameResult(item.report!, ref)))
+	)
+		rejected.push("report_reference_missing");
+	if (!item.report && call.value.reportRefs?.length)
+		rejected.push("unexpected_report");
 	if (utterance !== "") {
 		// Whole or in part: a sentence the agent already said is not said again.
 		const earlier = new Set(
@@ -185,7 +200,9 @@ export async function compose(
 		// else waits for it (user, 2026-11-09: "見送りばっかりしてる"). Keeping what was declined "for
 		// now" until the user's next words (ag52-decline, 2026-11-10, not adopted) brought the same
 		// kind of question back again and again: the judge's questions fell (p=0.03).
-		if (utterance === "" || item.declines >= 2) {
+		if (item.report) {
+			item.deferUntil = now + st.intervalMs;
+		} else if (utterance === "" || item.declines >= 2) {
 			item.status = "dropped";
 			item.endedAt = now;
 		}
@@ -206,6 +223,7 @@ export async function compose(
 		utterance,
 		emotion: call.value.emotion,
 		noteId: item.noteId,
+		...(item.report ? { reportRefs: [{ ...item.report }] } : {}),
 		refs: [...item.refs],
 		at: now,
 	};

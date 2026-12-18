@@ -45,7 +45,17 @@ const goalStepContextSchema = z.strictObject({
 			evidenceRefs,
 		}),
 	),
-	evidence: z.array(z.strictObject({ ref, version: ref, summary: text })),
+	evidence: z.array(
+		z.strictObject({
+			ref,
+			version: ref,
+			summary: text,
+			origin: z.enum(["memory", "user", "experience", "world"]).optional(),
+			criterionIds: criterionIds.optional(),
+			reason: text.optional(),
+		}),
+	),
+	recheck: z.array(ref).optional(),
 	attempts: z.array(
 		z.strictObject({
 			ref,
@@ -182,6 +192,7 @@ type GoalStepResult =
 	| { status: "invalid"; reason: InvalidReason };
 
 const instructions = [
+	"recheck は訂正や失効で再確認が必要になった達成条件です。本人がこの目標について明示した条件は対応する criterionIds の範囲だけで優先し、他の目標や普段の好みに転用しません。経験や記憶は調べ方の手掛かりです。購入、予約などの許可や完了の証明には使えません。",
 	"登録された目標を、元の達成条件を保って進めてください。直前の試行で分かったことと、まだ不足していることを読み、提示された道具から次の一手と確認方法を選んでください。",
 	"失敗や部分達成では実際の観測を使って次の方法を決めます。再試行なら前回から変わった条件を示してください。既存の受付の照会と再開はホストが同じ受付IDで行います。進められる独立した条件があればそちらを進めます。",
 	"attempts の savedReceipt はホストが台帳に保存した実行先の受付と版です。resultRef がある observed と evidenceRefs はその版の保存済み結果です。担当が別ファイルに保存できないと述べた場合も、台帳にある観測を根拠として使います。act は新しい実作業を受付し、登録済み検査を選べば固定コマンドを実行します。保存済み結果の確認には台帳の観測を使います。",

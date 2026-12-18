@@ -112,7 +112,6 @@ describe.skipIf(!process.env.AGENCY_LIVE_SOCIAL)(
 						selectWhenEmpty: true,
 						[mode]: true,
 						standingInterests: interests,
-						hostTodos: true,
 						utteranceEmotion: true,
 						utteranceStyle: ttsUtteranceStyle,
 					});
@@ -165,7 +164,6 @@ describe.skipIf(!process.env.AGENCY_LIVE_SOCIAL)(
 								presence: "quiet",
 								foregroundBusy: false,
 								playerBusy: false,
-								todos: [],
 							},
 							signal,
 						);
@@ -211,7 +209,7 @@ describe.skipIf(!process.env.AGENCY_LIVE_SOCIAL)(
 					const earlier = await speak("earlier", 1_032_000);
 					const result = await runRespond({
 						chat: createProviderReply(settings.llm.main, meter),
-						tools: createMockToolPort({ now: () => 1_040_000 }),
+						tools: createMockToolPort(),
 						messages: [
 							{
 								role: "system",

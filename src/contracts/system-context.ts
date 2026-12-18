@@ -2,7 +2,6 @@ import type { z } from "zod";
 import type {
 	AgencyState,
 	Condition,
-	HostTodo,
 	HostTopic,
 	Limits,
 	Observation,
@@ -43,7 +42,6 @@ interface ModelData {
 	readonly tools: readonly ToolCapability[];
 	readonly limits: Limits;
 	readonly minutesSinceUserInput: number | null;
-	readonly todos?: readonly HostTodo[];
 }
 
 export interface UpdateModelData extends ModelData {
@@ -69,7 +67,7 @@ export interface SelectModelData extends ModelData {
 		readonly intentId: string;
 		readonly ref: string;
 	}[];
-	readonly opportunity: Omit<Opportunity, "topics" | "ambient" | "todos">;
+	readonly opportunity: Omit<Opportunity, "topics" | "ambient">;
 	readonly candidates: AgencyState["candidates"];
 	readonly deliveredMinutesAgo?: readonly number[];
 	readonly deliveredEmotions?: readonly (EmotionEmoji | null)[];

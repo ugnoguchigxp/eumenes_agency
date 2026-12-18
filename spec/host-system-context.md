@@ -12,14 +12,14 @@
 
 ## 2. 調査結果
 
-既存のplan.md、host-contract-v1.md、eumenes-integration-spike.md、verification-plan.md、todo/emotion/errand/self-research-design.md、公開export・実装・試験・standalone/evalを確認した。初期の契約案には未実装部分が多いため、現行コードを実際の接続契約と区別する。
+既存のplan.md、host-contract-v1.md、eumenes-integration-spike.md、verification-plan.md、emotion/self-research-design.md、公開export・実装・試験・standalone/evalを確認した。初期の契約案には未実装部分が多いため、現行コードを実際の接続契約と区別する。
 
 | 経路・部品 | 現行の組み立てと問題 | 対応案 |
 | --- | --- | --- |
 | `runtime.ts` → `model-call.ts` → `LlmPort.complete`（update） | `systemPrompt("update", condition, options)`が固定の役割・保存対象・自己出力・状態遷移・仕事の照合方針とwire説明を結合 | ホストのupdate全文へ置換。実行契約の説明は別の公開部品にする |
 | 同（select） | 固定参加方針に関心・雑談・仕事報告・質問・用事・感情・自発調査・配信文体を追加 | ホストのselect全文へ置換。各設定から指示を自動追加しない |
 | `prompts.ts` のupdate/select本文 | 終端項目の「再提案しない」、dueの整理指示、「迷うならwait」「idleならspeak」、質問・報告の優先などがuser入力にも存在 | ホスト構成では、中立な構造化データに置換。判断方針は本文へ残さない |
-| 同、データの並び | TODOを用事→質問→完了→進行中、話題を未使用・最終利用順にソート | ホスト構成では優先順位を付けず、提示対象の配列順と時刻・状態をデータとして渡す。既存の可視性・有界化は維持 |
+| 同、データの並び | 話題を未使用・最終利用順にソート | ホスト構成では優先順位を付けず、提示対象の配列順と時刻・状態をデータとして渡す。既存の可視性・有界化は維持 |
 | `respond-system.ts` / `styles.ts` | base、persona、spokenReplyStyle、emotionRules、toolRules。projection/openingもsystem内に置く | 自動使用しない。既存名の関数・文体定数は明示選択する実験用部品として残し、その性質をAPI文書に明記 |
 | `runRespond` → `ReplyPort.complete` | ホストのmessagesを受け取る。通常は指示追加なし。ただしsystemの有無・多重化を未検証 | 先頭に非空のsystemが正確に1件あることを検証。文字列はそのまま。動的な組み立ては既存messagesで可能 |
 | `respond.ts` のツール上限 | tool結果に「これまでの結果で答えること」を自動挿入 | 未実行・上限到達という結果データだけに変更。toolsを空にする上限制御は維持 |
@@ -52,7 +52,7 @@ type BackgroundSystemContext = {
 ```
 
 - オブジェクト指定時はホスト所有。文字列は前後の空白・改行も含めて無加工で渡す。trimは空白だけの設定を検出するためだけに使う。
-- provider関数は呼び出しごとに同期実行する。既存の`todos()`と同じ注入方式を使う。ホストが非同期に取得する資料は、呼び出し前にホスト側で取得し、closure等で参照する。
+- provider関数は呼び出しごとに同期実行する。ホストが非同期に取得する資料は、呼び出し前にホスト側で取得し、closure等で参照する。
 - providerに渡すものは、その呼び出しに提示する有界なデータの独立したsnapshot（状態、観測、新着ID、時刻、機会、候補、配信履歴、関心・話題・仕事、実行制限）と出力契約。用途別の型を公開し、runtimeの可変状態そのものを渡さない。データは既存の入力から作り、新しい状態モデルを導入しない。
 - runtime生成時に両用途の設定の存在・型・静的文字列を検証する。providerの空白・非文字列戻り値・例外も、対象LLMの呼び出しと予算消費の前に`SystemContextConfigurationError`として明示する。通常のLLM失敗やquarantineへ変換しない。
 - providerはupdate後の新しい状態を見てselectを構成できる。selectのprovider自体の不正は、そのselectを呼ばずに失敗する（先行して成功したupdateまで遡って未実行とはしない）。
@@ -103,8 +103,6 @@ const runtime = createAgencyRuntime({
     select: input => hostInstructions.select(input),
   },
   hostTopics: true,
-  hostTodos: true,
-  todos: () => currentTodos,
 });
 
 await runRespond({
@@ -122,7 +120,7 @@ await runRespond({
 
 参照先は`/Users/y.noguchi/Code/eumenes`の現行実装。調査時点の内容であり、この依頼では変更・検証しない。
 
-1. `api/application/agency/host.ts:newRuntime`へ、EumenesのSystemContext資産から構成したupdate/select全文またはproviderを渡す。`utteranceStyle`へ追加する現方式を置き換える。`hostTopics`/`hostTodos`/`utteranceEmotion`はデータ提示と出力契約の設定として維持できる。
+1. `api/application/agency/host.ts:newRuntime`へ、EumenesのSystemContext資産から構成したupdate/select全文またはproviderを渡す。`utteranceStyle`へ追加する現方式を置き換える。`hostTopics`/`utteranceEmotion`はデータ提示と出力契約の設定として維持できる。
 2. 同`conversationAgent.system`は現在`respondSystemParts`を返し、`dialogue/service/context-system.ts:systemText`がEumenes資産と結合している。Agencyのparts・TTS定数の参照をやめ、Eumenesを正本とする全文/部品へ変更する。必要な感情の受信形式は公開契約から確認する。
 3. `api/application/agency/llm-port.ts`は現在、会話prefixがある場合に`request.system + request.prompt`を`deps.task`へ渡す。新契約ではホスト指定の用途別systemを唯一のsystemとして渡し、promptはデータとして別に保持する必要がある。会話の既存systemを残してTaskへ指示を追加する方式では、用途別全文置換を保証できない。
 4. `executeControl`の`instructions`、会話prefix/session再利用、下流のprovider・エラー回復による組み立ても、Eumenesの最終送信境界で捕捉試験する。用途やsystemが違う呼び出し間で旧指示を保持しないことを確認する。
@@ -165,7 +163,7 @@ await runRespond({
 
 packageは`0.1.0`へ更新。`RuntimeDeps.systemContext`、`BackgroundSystemContext`、`SystemContextSource<T>`、`UpdateSystemContextInput` / `SelectSystemContextInput`、`UpdateModelData` / `SelectModelData` / `ModelStateData`、`SystemContextConfigurationError`を公開した。providerの引数は`{ data, outputContract }`で、`data`はJSONとしてLLMへ渡すものの独立したコピー。ホストは設定とこのsnapshotから全文を構成する。providerからdataを変更しても、呼び出し用に先に確定したJSONと実際の状態・検証入力は変更されない。
 
-`agencyOutputContract("update" | "select", { condition, hostTodos?, utteranceEmotion? })`は用途別のschemaとdescriptionを返す。B0には推論契約がない。通常応答の受信形式は`replyOutputContract.description`で公開した。これらの説明文をAgencyがメッセージへ加えることはない。schema、`fromWire`とsettle/participation/receipt検証は従来のまま実行する。
+`agencyOutputContract("update" | "select", { condition, utteranceEmotion? })`は用途別のschemaとdescriptionを返す。B0には推論契約がない。通常応答の受信形式は`replyOutputContract.description`で公開した。これらの説明文をAgencyがメッセージへ加えることはない。schema、`fromWire`とsettle/participation/receipt検証は従来のまま実行する。
 
 `respondSystem`から`projection` / `opening`オプションを削除した。必要な場合は`respondReferenceData({ projection, opening })`でエスケープ済み資料を作り、user等のデータメッセージに配置する。これは参照資料の整形だけを行い、発話判断や人格の指示を含まない。独自のJSON等で資料を渡してもよい。信頼境界をLLMへ説明する文は、ホスト自身のSystemContextに置く。
 

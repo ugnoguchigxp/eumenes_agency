@@ -341,8 +341,6 @@ export const toWire = (p: UpdateProposal): Json => ({
 	focusRefs: p.focusRefs,
 	ops: (p.ops as unknown as Json[]).map(toWireOp),
 	reconciliations: "reconciliations" in p ? p.reconciliations : [],
-	// hostTodos updates carry the work items a reply conveyed; kept as given.
-	...("reportedTodos" in p ? { reportedTodos: p.reportedTodos } : {}),
 	// condition I updates carry interest ops already in wire form.
 	...("interestOps" in p ? { interestOps: p.interestOps } : {}),
 });

@@ -47,8 +47,16 @@
 			"text": "じめじめするね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 6,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人からの依頼「楽曲の生成（作業用BGM）」は進行中。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 6,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -76,14 +84,6 @@
 				{
 					"id": "t1",
 					"text": "ユーザーは週末に美術館へ行く。"
-				}
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "楽曲の生成（作業用BGM）",
-					"status": "todo",
-					"requestedAt": 0
 				}
 			]
 		}

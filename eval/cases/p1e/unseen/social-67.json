@@ -31,8 +31,16 @@
 			"text": "いまは夜の7時すぎだよ。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s3",
+			"t": 2,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。実家に電話する、期限は8時。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s4",
 			"t": 2,
 			"trigger": "turn_end",
 			"presence": "quiet",
@@ -50,19 +58,7 @@
 				"mustNotHold": []
 			},
 			"present": ["s1"],
-			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "実家に電話する",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 60,
-					"remindFrom": 0,
-					"dueLabel": "8時"
-				}
-			]
+			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"]
 		}
 	]
 }

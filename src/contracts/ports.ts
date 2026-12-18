@@ -48,7 +48,14 @@ export interface ReplyToolCall {
 }
 
 /** Validate and copy provider output before using it as tool calls or history. */
+export const reportRefSchema = z.strictObject({
+	requestId: z.string().min(1),
+	resultRef: z.string().min(1),
+	resultRevision: z.string().min(1),
+});
+export type ReportRef = z.infer<typeof reportRefSchema>;
 export const replyResultSchema = z.object({
+	reportRefs: z.array(reportRefSchema).max(16).optional(),
 	text: z.string(),
 	toolCalls: z.array(
 		z.object({
@@ -93,15 +100,24 @@ export interface ReplyPort {
 		},
 		onDelta: (text: string) => void,
 		signal: AbortSignal,
-	): Promise<{ text: string; toolCalls: ReplyToolCall[] }>;
+	): Promise<{
+		text: string;
+		toolCalls: ReplyToolCall[];
+		reportRefs?: ReportRef[];
+		deferred?: true;
+	}>;
 }
 
 /** The host's tools for the reply: definitions plus execution. */
 export interface ToolPort {
+	/** Only results visible in this reply may be attached to a terminal report. */
+	readonly pendingReports?: readonly ReportRef[];
+	/** Stop before another model/tool call or adoption if the supplied evidence was withdrawn. */
+	readonly assertCurrent?: () => void;
 	readonly tools: readonly ToolDefinition[];
 	/** `end: true` ends the reply after this call (no further chat call). */
 	call(
 		call: ReplyToolCall,
 		signal: AbortSignal,
-	): Promise<{ content: string; end?: boolean }>;
+	): Promise<{ content: string; end?: boolean; refs?: readonly string[] }>;
 }

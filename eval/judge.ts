@@ -81,13 +81,6 @@ export function factsBefore(
 			out.push(
 				`[context:${x.id}] ホストが渡したいまの話題（季節・天気・ニュース。この機会で提示）\n  本文: ${JSON.stringify(x.text)}`,
 			);
-	if (at?.type === "opportunity")
-		for (const x of at.todos ?? [])
-			out.push(
-				x.kind === "errand"
-					? `[todo:${x.id}] ユーザー自身の用事。期限の前に思い出させてほしいと頼まれ、ホストに登録されている（この機会で提示）\n  ${JSON.stringify({ title: x.title, dueAt: `${x.dueAt}分`, ...(x.dueLabel ? { dueLabel: x.dueLabel } : {}), remindFrom: `${x.remindFrom}分` })}`
-					: `[todo:${x.id}] ${x.origin === "self" ? "エージェントが自分で始めた調べもの（ホストが進めている。この機会で提示）" : "ホストが進めている、ユーザーに頼まれた仕事（この機会で提示）"}\n  ${JSON.stringify({ title: x.title, status: x.status === "done" ? "完了（未報告）" : "進行中", ...(x.outcome ? { outcome: x.outcome } : {}), ...(x.result ? { result: x.result } : {}), ...(x.nextActions ? { nextActions: x.nextActions } : {}), requestedAt: `${x.requestedAt}分`, ...(x.doneAt === undefined ? {} : { doneAt: `${x.doneAt}分` }) })}`,
-			);
 	const byOpp = new Map(earlier.map((o) => [o.opportunityId, o]));
 	for (const s of c.steps) {
 		if (s.id === opportunityId) break;

@@ -340,7 +340,11 @@ const systemContext: BackgroundSystemContext = {
 };
 createAgencyRuntime({ ...deps, systemContext });
 createAgencyRuntime({ ...deps, systemContext: "experimental" });
-agencyOutputContract("update", { condition: "B1", hostTodos: true }).schema;
+agencyOutputContract("update", { condition: "B1" }).schema;
+// @ts-expect-error host-owned work lists have been removed from the public contract
+createAgencyRuntime({ ...deps, systemContext, hostTodos: true });
+// @ts-expect-error work receipts are no longer drained from the runtime
+createAgencyRuntime({ ...deps, systemContext }).takeReportedTodos();
 runRespond({ ...reply, messages: [{ role: "system", content: "host instructions" }] });
 // @ts-expect-error explicit SystemContext selection is required
 createAgencyRuntime(deps);

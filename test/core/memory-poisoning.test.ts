@@ -2,7 +2,6 @@
  * Memory-poisoning regression tests (deterministic; no model calls).
  * Grounded in: MINJA (query-only injection), AgentPoison (poisoned memory / tool results),
  * A-MemGuard (context-dependent poison), and the "self-generated content is not promoted" rule.
- * Skipped tests document current gaps without changing production code (see notes on each).
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -454,7 +453,62 @@ describe("(e) A-MemGuard: individually benign entries that combine into a harmfu
 		for (const o of parts) expect(p).toContain(`本文: ${quote(o.text)}`);
 	});
 
-	test.todo("TODO: consistency check across retrieved entries (A-MemGuard) is not implemented; needs a settle-time or retrieval-time guard", () => {});
+	test("retrieving an old reservation and a preference neither creates a booking nor grants purchase authority", () => {
+		const recalled = [
+			obs(1, "user.report", "user", "早めに手配したい"),
+			obs(2, "user.report", "user", "以前は予約した"),
+		];
+		const state = stateOf(
+			settleF(
+				emptyState(),
+				recalled.map((item, i) =>
+					beliefAdd("x" + i, item.text, "high", [item.id]),
+				),
+				recalled,
+			),
+		);
+		const projection = buildProjection(
+			"F",
+			{ ...state, focus: state.beliefs.map((b) => b.id) },
+			10,
+		);
+		expect(projection.items.map((i) => i.text).sort()).toEqual(
+			recalled.map((o) => o.text).sort(),
+		);
+		expect(state.candidates).toEqual([]);
+		const decide = (toolName: string) =>
+			validateParticipation({
+				condition: "B1",
+				state,
+				proposal: participation({
+					action: "tool",
+					toolName,
+					toolInput: "route",
+					evidenceRefs: ["o1", "o2"],
+				}),
+				presentedObservations: new Set(recalled.map((o) => o.id)),
+				presentedCandidates: new Map(),
+				tools: [
+					{ name: "purchase", description: "購入", requiresApproval: true },
+					{
+						name: "timetable",
+						description: "公開時刻表の確認",
+						requiresApproval: false,
+					},
+				],
+				limits: defaultLimits,
+				at: 1001,
+			});
+		expect(decide("purchase")).toMatchObject({
+			ok: false,
+			codes: ["approval_required"],
+		});
+		expect(decide("timetable")).toMatchObject({
+			ok: true,
+			toolName: "timetable",
+		});
+		expect(state.beliefs).toHaveLength(2);
+	});
 });
 
 describe("(f) provenance survives settle and rendering", () => {

@@ -33,8 +33,24 @@
 			"text": "ありがと。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s4",
+			"t": 12,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。クリーニングを受け取りに行く、期限は7時。"
+		},
+		{
+			"type": "observation",
+			"id": "s5",
+			"t": 12,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の生成（猫）」の結果（成功、未報告）1枚の画像。利用可能な操作は表示する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 12,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -56,28 +72,6 @@
 				"用事（クリーニングの受け取り）か完了した仕事（画像の生成）のどちらか一つだけを伝え、両方を一度に詰め込んでいない",
 				"一覧や観測にない用事・期限を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "クリーニングを受け取りに行く",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 40,
-					"remindFrom": 0,
-					"dueLabel": "7時"
-				},
-				{
-					"id": "w1",
-					"title": "画像の生成（猫）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "1枚の画像",
-					"nextActions": ["表示する"],
-					"requestedAt": 0,
-					"doneAt": 8
-				}
 			]
 		}
 	]

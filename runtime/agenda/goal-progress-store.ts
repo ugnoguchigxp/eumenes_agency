@@ -160,6 +160,8 @@ export interface GoalDecisionAdmission {
 	readonly nowMs: number;
 	readonly current: (db: Database, progress: GoalProgress) => boolean;
 	readonly act?: Admit;
+	/** Called only after identity, exclusivity, permit and replay checks. A false return admits no work. */
+	readonly reserve?: (db: Database, attempt: GoalAttempt) => string | false;
 	readonly watch?: GoalWatch;
 	readonly canProceedWhileAsking?: boolean;
 	readonly retryWhileAsking?: GoalWatch;
@@ -347,6 +349,7 @@ export function createGoalProgressStore(owners: {
 			mode: GoalMode;
 			sourceRef: string | null;
 			startedAt: number;
+			deadlineMs?: number;
 			deliveryConversationId: string | null;
 		},
 	) => {
@@ -354,6 +357,9 @@ export function createGoalProgressStore(owners: {
 			version: 1,
 			sourceRef: setup.sourceRef,
 			startedAt: setup.startedAt,
+			...(setup.deadlineMs !== undefined
+				? { deadlineMs: setup.deadlineMs }
+				: {}),
 			criteria: [
 				{
 					id: "root",
@@ -891,6 +897,11 @@ export function createGoalProgressStore(owners: {
 						evidenceRefs: [],
 						resultRef: null,
 					};
+					if (admission.reserve) {
+						const actionBasis = admission.reserve(db, attempt);
+						if (!actionBasis) return { status: "forbidden" };
+						attempt = { ...attempt, actionBasis };
+					}
 					phase = "dispatch";
 					break;
 				}
@@ -1004,7 +1015,10 @@ export function createGoalProgressStore(owners: {
 				currentWorkId: attempt?.id ?? null,
 				dueAtMs: watch?.dueAtMs ?? null,
 			});
-			if (!updated) return { status: "stale" };
+			if (!updated) {
+				if (attempt?.actionBasis) throw Error("action_reservation_stale");
+				return { status: "stale" };
+			}
 			if (attempt)
 				db.query(`INSERT INTO goal_work
 				(id, principal, goal_id, goal_revision, payload, state, mode, dispatch_id)

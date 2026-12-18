@@ -149,15 +149,14 @@ TTLは候補の実行可能期間、reviewAfterは意図を再検討する時点
 
 ## 10. 通常の返答（2026-10-25 追記）
 
-agency は自発発話に加えて、利用者の発言への返答も受け持つ（Eumenes の `spec/agency-conversation-agent-design-2026-10-25.md`）。公開名は次のとおり。詳細と仕事（TODO）の照合は [todo-design.md §10](todo-design.md)。
+agency は自発発話に加えて、利用者の発言への返答も受け持つ（Eumenes の `spec/agency-conversation-agent-design-2026-10-25.md`）。公開名は次のとおり。旧ホストの仕事一覧は廃止した。[移行と検証範囲](goal-driven-curiosity-implementation-plan-2026-12-18.md)を参照。
 
 | 公開名 | 内容 |
 | --- | --- |
 | `respondSystem(options)` | 返答の system の文。`interests`（`StandingInterest[]`）・`spoken`・`emotion`・`projection`（`AgencyProjection`）・`opening`（先に話しかけた内容）。ツールの定義は含まない |
 | `runRespond(input)` | 返答の1回。`ReplyPort.complete` を呼び、tool 呼出しを `ToolPort.call` で順に実行して続ける。上限（既定4回）の後はツールなしで最後の呼出し。`end: true` で終わる。感情が有効なら先頭の絵文字をストリームから除いて返す。戻り値 `{ text, emotion?, ended, calls }` |
 | `ReplyPort` / `ToolPort` / `ToolDefinition` / `ReplyMessage` | ホストが渡す口（OpenAI の chat 形式）。Provider の選択は package の外 |
-| `createMockToolPort()` | 試験・CLI 用。Eumenes と同名の `find_toolchain`・`delegate`・`work`・`memory`、TODO を `HostTodo[]` で公開し、`complete`・`ask`・`archive` で試験から動かす |
-| `AgencyRuntime.takeReportedTodos()` / `RuntimeDeps.todos` | 通常の返答が伝えた完了済みの仕事の照合（hostTodos のみ） |
+| `createMockToolPort()` | 試験・旧 CLI 用。`find_toolchain`、`delegate`、`memory` を模擬する。`delegate` は `workRef` 付きの受付結果を返す。実際の実行と結果受領は [仮想ホスト](../examples/virtual-eumenes/mock-scenario.ts) で検証する |
 
 ## 11. 記憶汚染への対策（2026-10-27 追記）
 
@@ -172,7 +171,7 @@ agency は自発発話に加えて、利用者の発言への返答も受け持�
 
 自分の出力だけを根拠にした medium / low の信念は、これまでどおり作れる（V4 の方針。誤りは会話での訂正で正す）。
 
-描画: 観測・メモ・信念・記憶の話題・周辺情報・関心・仕事の題名／質問／結果／次の操作・用事の期限表示・ツールの説明・参照資料とそのメタデータ・先に話しかけた内容など、外から来た本文はすべて `quote()` を通す。JSON の文字列にし、改行、`<`、`>`、U+2028、U+2029 をエスケープする。本文で見出し・行・タグ（`</参照資料>` など）を偽装できない。
+描画: 観測・メモ・信念・記憶の話題・周辺情報・関心・担当から受け取った結果・ツールの説明・参照資料とそのメタデータ・先に話しかけた内容など、外から来た本文はすべて `quote()` を通す。JSON の文字列にし、改行、`<`、`>`、U+2028、U+2029 をエスケープする。本文で見出し・行・タグ（`</参照資料>` など）を偽装できない。
 
 `ProjectionItem` は、信念について省略可能な `status`（状態）・`confidence`（確信度）・`evidence`（根拠の観測 id）・`provenance`（出所の内訳。例 `user×1, self×1`）を持つ。返答の参照資料には `確信度=medium / 根拠: o1, o2（user×1, self×1）` のようにデータとして出す。`buildProjection(condition, state, maxItems, observations?)` は、観測が渡されたときだけ `provenance` を付ける（runtime は ledger の全観測を渡す）。
 

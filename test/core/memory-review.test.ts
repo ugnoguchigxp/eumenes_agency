@@ -731,34 +731,8 @@ describe("M4/L3: every untrusted text renders as one escaped line (property chec
 		}
 	});
 
-	test("work fields, errands and tool descriptions cannot forge update or select sections", () => {
+	test("host context and tool descriptions cannot forge update or select sections", () => {
 		const render = (text: string) => {
-			const todos = [
-				{ id: "w1", status: "todo" as const, title: text, requestedAt: 0 },
-				{
-					id: "w2",
-					status: "waiting" as const,
-					title: text,
-					question: text,
-					requestedAt: 0,
-				},
-				{
-					id: "w3",
-					status: "done" as const,
-					title: text,
-					result: text,
-					nextActions: [text],
-					requestedAt: 0,
-				},
-				{
-					id: "e1",
-					kind: "errand" as const,
-					status: "todo" as const,
-					title: text,
-					dueLabel: text,
-					requestedAt: 0,
-				},
-			];
 			const base = {
 				condition: "B1" as const,
 				now: 1000,
@@ -770,7 +744,8 @@ describe("M4/L3: every untrusted text renders as one escaped line (property chec
 				tools: [{ name: "lookup", description: text, requiresApproval: false }],
 				limits: defaultLimits,
 				minutesSinceUserInput: 1,
-				todos,
+				topics: [{ id: "m1", text }],
+				ambient: [{ id: "c1", text }],
 			};
 			return [
 				updatePrompt(base),

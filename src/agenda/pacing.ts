@@ -254,12 +254,17 @@ export const canDig = (st: AgendaState, now: number) =>
 	(st.dugAt === null || Math.max(st.lastInfoAt, st.lastUserAt ?? 0) > st.dugAt);
 
 /** The research to start next, if any. */
-export const nextResearch = (st: AgendaState, now: number) =>
+export const nextResearch = (
+	st: AgendaState,
+	now: number,
+	requestsOnly = false,
+) =>
 	st.items
 		.filter(
 			(i) =>
 				i.status === "open" &&
 				i.kind === "research" &&
+				(!requestsOnly || i.requested) &&
 				!isAssignment(i) &&
 				(i.deferUntil === null || i.deferUntil <= now) &&
 				!workHeld(st, i) &&

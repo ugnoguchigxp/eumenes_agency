@@ -2,6 +2,8 @@
  * Contracts of the agenda agent (spec/always-on-agenda-design-2026-11-08.md): code keeps the list
  * of things to do and decides when and which; the model reads words and writes content.
  */
+import { reportRefSchema, type ReportRef } from "../contracts/ports.ts";
+export type { ReportRef } from "../contracts/ports.ts";
 import { z } from "zod";
 import { emotionEmojis, type EmotionEmoji } from "../contracts/emotion.ts";
 
@@ -107,6 +109,7 @@ export type AgendaKind = (typeof agendaKinds)[number];
 
 /** One thing to do. `refs` say what it rests on; forgetting any of them drops it. */
 export interface AgendaItem {
+	readonly report?: ReportRef;
 	readonly id: string;
 	readonly kind: AgendaKind;
 	readonly text: string;
@@ -167,6 +170,7 @@ export interface AgendaItem {
 export const AGENDA_SNAPSHOT_VERSION = 1;
 export const agendaSnapshotSchema = z.strictObject({
 	version: z.literal(AGENDA_SNAPSHOT_VERSION),
+	forgotten: z.array(z.string().min(1)).optional(),
 	at: z.number(),
 	/** The id counter: ids made after a restore never collide with restored ones. */
 	n: z.number().int().min(0),
@@ -188,6 +192,7 @@ export const agendaSnapshotSchema = z.strictObject({
 				noteId: z.string().nullable(),
 				createdAt: z.number(),
 				declines: z.number().int().min(0),
+				report: reportRefSchema.optional(),
 				checkedRequest: z.string().nullable().optional(),
 				delegatedTo: z.string().optional(),
 				question: z.string().nullable().optional(),
@@ -203,6 +208,7 @@ export type AgendaSnapshot = z.infer<typeof agendaSnapshotSchema>;
 /** Words in the conversation: the user's, the agent's reply, the agent's own speech. */
 /** A tool the reply called, with what it got back (kept so the next reply sees what it did). */
 export interface ReplyCall {
+	readonly refs?: readonly string[];
 	readonly name: string;
 	readonly arguments: string;
 	readonly content: string;
@@ -270,6 +276,7 @@ export type AgendaCall =
 	| {
 			readonly purpose: "compose";
 			readonly item: {
+				readonly id?: string;
 				readonly kind: AgendaKind;
 				readonly text: string;
 				readonly topic: string | null;
@@ -306,6 +313,7 @@ export interface AgendaMarks {
 
 /** A note the researcher wrote (a Markdown document in the host's store), cited `note:<id>`. */
 export interface NoteRef {
+	readonly revision?: string;
 	readonly id: string;
 	readonly title: string;
 	readonly summary: string;
@@ -336,6 +344,7 @@ export type AgendaTicket =
 	| {
 			readonly id: string;
 			readonly kind: "speak";
+			readonly reportRefs?: readonly ReportRef[];
 			readonly itemId: string;
 			readonly itemKind: "ask" | "talk";
 			readonly utterance: string;
@@ -354,6 +363,9 @@ export interface StepHost {
 	 * (a report of work the user asked for, an assignee's question) is said there.
 	 */
 	readonly promisedOnly?: boolean;
+	/** Durable owner controls are distinct from this conversation's own quiet period. */
+	readonly speechStopped?: boolean;
+	readonly requestsOnly?: boolean;
 }
 
 export interface CallRecord {
@@ -523,6 +535,7 @@ export const RUNNING_THEME_OVERLAP = 0.3;
 export const NOTE_FRESH_MS = 24 * 3_600_000;
 
 export const composeSchema = z.strictObject({
+	reportRefs: z.array(reportRefSchema).max(1).optional(),
 	utterance: z.string().nullable(),
 	/** The feeling the utterance is said with (null when declining). */
 	emotion: z.enum(emotionEmojis).nullable(),

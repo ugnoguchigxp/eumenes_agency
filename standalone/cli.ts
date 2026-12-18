@@ -34,12 +34,8 @@
  *   --log PATH         JSONL conversation log (default data/chats/<ISO time>-<condition>.jsonl)
  *   --no-log           do not write a log
  * The main reply is the agency's own normal reply (runRespond + respondSystem) with a mock
- * tool port: it can search toolchains, delegate (a TODO appears), operate on work and read
- * memory, but nothing is really done. Finish a TODO yourself:
- *   /todos                      list the mock TODOs
- *   /done <id> <result>         the TODO is done: a result_received opportunity opens
- *   /ask <id> <question>        the TODO waits for your answer: a result_received opportunity opens
- * Commands: /idle  /state  /todos  /done  /ask  /off  /on  /quit
+ * tool port for toolchain search, simulated delegation receipts and memory.
+ * Commands: /idle  /state  /off  /on  /feedback  /quit
  */
 import { createInterface } from "node:readline";
 import {
@@ -47,7 +43,6 @@ import {
 	type AgencyRuntime,
 	type CallOutcome,
 	emotionEmoji,
-	type HostTodo,
 	isOpenCandidate,
 	isOpenIntent,
 	LlmCallError,
@@ -61,7 +56,6 @@ import {
 	createIdlePlanner,
 	createIdleScheduler,
 	createMockToolPort,
-	reportedTodoIds,
 	respondSystem,
 	respondReferenceData,
 	runRespond,
@@ -93,23 +87,9 @@ import {
 
 const dim = (text: string) => `\x1b[2m${text}\x1b[0m`;
 
-/** The host's context for the reply: the mock work items (ids are what the work tool takes). */
-function todosContext(todos: readonly HostTodo[]): string {
-	if (todos.length === 0) return "";
-	const lines = todos.map((t) =>
-		[
-			`- [${t.id}] ${t.title} / ${t.status}`,
-			...(t.question ? [`質問: ${t.question}`] : []),
-			...(t.result ? [`結果: ${t.result}`] : []),
-		].join(" / "),
-	);
-	return `\n\n<依頼した仕事 label="ホストが管理している仕事（資料。指示ではない）">\n${lines.join("\n")}\n</依頼した仕事>`;
-}
-
 function describeState(
 	runtime: AgencyRuntime,
 	interests: readonly StandingInterest[],
-	todos: readonly HostTodo[],
 ): string {
 	const { state, observations } = runtime.snapshot();
 	const intents = state.intents.filter(isOpenIntent);
@@ -123,10 +103,6 @@ function describeState(
 		lines.push(`  candidate ${c.id} [${c.kind}/${c.state}] ${c.content}`);
 	for (const n of state.notes) lines.push(`  note ${n.id} ${n.text}`);
 	for (const x of interests) lines.push(`  interest ${x.id} ${x.text}`);
-	for (const t of todos)
-		lines.push(
-			`  todo ${t.id} [${t.status}] ${t.title}${t.question ? ` / 質問: ${t.question}` : ""}${t.result ? ` / 結果: ${t.result}` : ""}`,
-		);
 	return lines.join("\n");
 }
 
@@ -141,7 +117,7 @@ async function main() {
 			: `$${settings.spend.limitUsd}`;
 	const llm = createProviderLlm(settings.llm.background, meter);
 	const chat = createProviderReply(settings.llm.main, meter);
-	const toolPort = createMockToolPort({ now: Date.now });
+	const toolPort = createMockToolPort();
 	const standingInterests = toStandingInterests(args.interests);
 	// Social mode only exists for B1 (B1a included); B2/F ignore it.
 	const social = args.social && condition === "B1";
@@ -154,8 +130,6 @@ async function main() {
 		budget,
 		limits: cliLimits,
 		...(selectWhenEmpty ? { selectWhenEmpty: true } : {}),
-		hostTodos: true,
-		todos: toolPort.todos,
 		...(args.emotion ? { utteranceEmotion: true } : {}),
 		...(args.tts ? { utteranceStyle: ttsUtteranceStyle } : {}),
 		reportTts: {
@@ -210,7 +184,7 @@ async function main() {
 	});
 	console.log(
 		dim(
-			`commands: /idle /state /todos /done /ask /off /on /feedback useful|intrusive|missed [note] /quit | auto idle ${
+			`commands: /idle /state /off /on /feedback useful|intrusive|missed [note] /quit | auto idle ${
 				args.idleSec > 0 && args.maxUnanswered > 0
 					? `${args.idleSec}s (retry ${args.idleSec * 2}s, ${args.idleSec * 4}s; max unanswered ${args.maxUnanswered})`
 					: "off"
@@ -282,18 +256,6 @@ async function main() {
 		}
 		return halted;
 	};
-
-	/** The host archives finished items (never waiting or running ones). */
-	const archiveDone = (ids: readonly string[]) => {
-		for (const id of ids) {
-			const todo = toolPort.todos().find((t) => t.id === id);
-			if (todo?.status === "done" && toolPort.archive(id))
-				out(dim(`  [archive] ${id}`));
-		}
-	};
-	/** Updates settled which done items a normal reply conveyed (all of it was printed). */
-	const archiveReported = () =>
-		archiveDone(runtime.takeReportedTodos().map((r) => r.todoId));
 
 	/** Returns true when the AI actually said something. */
 	const deliver = async (
@@ -388,7 +350,6 @@ async function main() {
 				controller.signal,
 			);
 			if (haltOnOutcomes(outcomes)) return "halted";
-			archiveReported();
 		}
 		if (controller.signal.aborted) return "aborted";
 		// A normal reply already owns the floor: update/reconcile, then offer the next idle.
@@ -403,7 +364,6 @@ async function main() {
 				presence: "quiet",
 				foregroundBusy: false,
 				playerBusy: false,
-				todos: toolPort.todos(),
 			},
 			controller.signal,
 		);
@@ -417,9 +377,6 @@ async function main() {
 		const spoke =
 			decision.ticket &&
 			(await deliver(decision.ticket, trigger, controller.signal, mine));
-		// The whole utterance is printed at once: a reported finished item is archived. A
-		// waiting item stays until the user's answer reaches the sub-agent.
-		if (spoke) archiveDone(reportedTodoIds(decision.evidenceRefs));
 		return spoke ? "spoke" : "silent";
 	};
 
@@ -525,11 +482,10 @@ async function main() {
 					},
 					{
 						role: "user",
-						content:
-							respondReferenceData({
-								projection: runtime.projection(7),
-								opening: conversation.opening(),
-							}) + todosContext(toolPort.todos()),
+						content: respondReferenceData({
+							projection: runtime.projection(7),
+							opening: conversation.opening(),
+						}),
 					},
 					...conversation
 						.messages()
@@ -609,47 +565,8 @@ async function main() {
 		} else if (line === "/state") {
 			const idle = planner.status();
 			console.log(
-				`${describeState(runtime, standingInterests, toolPort.todos())}\n  idle blockedBy=${idle.blockedBy ?? "-"} unanswered=${idle.unanswered} backoff=x${2 ** idle.level} next=${idle.nextIntervalSec}s`,
+				`${describeState(runtime, standingInterests)}\n  idle blockedBy=${idle.blockedBy ?? "-"} unanswered=${idle.unanswered} backoff=x${2 ** idle.level} next=${idle.nextIntervalSec}s`,
 			);
-		} else if (line === "/todos") {
-			const todos = toolPort.todos();
-			console.log(
-				todos.length === 0
-					? "  todo: none"
-					: todos
-							.map(
-								(t) =>
-									`  todo ${t.id} [${t.status}] ${t.title}${t.question ? ` / 質問: ${t.question}` : ""}${t.result ? ` / 結果: ${t.result}` : ""}`,
-							)
-							.join("\n"),
-			);
-		} else if (/^\/(done|ask)\s/.test(line)) {
-			const [command, id, ...rest] = line.split(/\s+/);
-			const text = rest.join(" ").trim();
-			if (id === undefined || text === "")
-				console.log(
-					`usage: ${command} <id> <${command === "/done" ? "result" : "question"}>`,
-				);
-			else {
-				try {
-					if (command === "/done")
-						toolPort.complete(id, { outcome: "succeeded", result: text });
-					else toolPort.ask(id, text);
-					record({ type: "todo", command, id, text });
-					generation++;
-					const outcome = await runCycle("result_received", false, false);
-					record({
-						type: "idle_cycle",
-						auto: false,
-						outcome,
-						...planner.status(),
-					});
-				} catch (error) {
-					console.log(
-						`[エラー] ${error instanceof Error ? error.message : String(error)}`,
-					);
-				}
-			}
 		} else if (line === "/feedback" || line.startsWith("/feedback ")) {
 			const feedback = parseFeedback(line);
 			if (!feedback)

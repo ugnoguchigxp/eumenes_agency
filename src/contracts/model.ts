@@ -112,12 +112,6 @@ export interface Opportunity {
 	 * them beyond the text. Used with deps.hostTopics; absent in eval except social cases.
 	 */
 	readonly ambient?: readonly HostTopic[];
-	/**
-	 * Host-tracked work the user asked for (e.g. a song generation, a pipeline): open (`todo`),
-	 * waiting-for-the-user (`waiting`) and finished-but-unreported (`done`) items. Shown to select with refs `todo:<id>`; the host
-	 * archives a done item once an utterance citing it is delivered. Used with deps.hostTodos.
-	 */
-	readonly todos?: readonly HostTodo[];
 }
 
 export interface HostTopic {
@@ -125,44 +119,6 @@ export interface HostTopic {
 	readonly text: string;
 	/** All host inputs used to produce this value; never inserted into model data. */
 	readonly input?: import("./memory.ts").InputContext;
-}
-
-export interface HostTodo {
-	readonly input?: import("./memory.ts").InputContext;
-	readonly id: string;
-	/**
-	 * work (default): background work the host does for the user. errand: the user's own task with
-	 * a deadline that the user asked to be reminded of (spec/errand-design.md); always `todo`.
-	 */
-	readonly kind?: "work" | "errand";
-	/** work: who started it. self = the agent's own research (spec/self-research-design.md). */
-	readonly origin?: "user" | "self";
-	/** One line, e.g. 「楽曲の生成（夜のドライブ向け）」. */
-	readonly title: string;
-	/**
-	 * todo: in progress. waiting: the sub-agent asked the user a question (`question`) and the
-	 * work is blocked until it is answered. done: finished (see outcome/result).
-	 */
-	readonly status: "todo" | "waiting" | "done";
-	/** For waiting: the sub-agent's question, one line (never invented by the agent). */
-	readonly question?: string;
-	/** For done: how it ended. */
-	readonly outcome?: "succeeded" | "partial" | "failed";
-	/** For done: one-line result from the host (never invented by the agent). */
-	readonly result?: string;
-	/** For done: actions the host can carry out next (e.g. 「再生する」); only these are offered. */
-	readonly nextActions?: readonly string[];
-	readonly requestedAt: number;
-	readonly doneAt?: number;
-	/** errand: the deadline. */
-	readonly dueAt?: number;
-	/**
-	 * errand: from when a reminder fits (the host's reminder window, e.g. two hours before the
-	 * deadline). Outside [remindFrom, dueAt) the errand is not shown to select.
-	 */
-	readonly remindFrom?: number;
-	/** errand: the deadline as the user would say it, formatted by the host (e.g. 「10時半」). */
-	readonly dueLabel?: string;
 }
 
 export interface ToolCapability {

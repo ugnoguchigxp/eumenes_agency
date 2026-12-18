@@ -96,7 +96,6 @@ describe.skipIf(!process.env.AGENCY_LIVE_SOCIAL)(
 						condition: "B1",
 						selectWhenEmpty: true,
 						[mode]: true,
-						hostTodos: true,
 						utteranceEmotion: true,
 						utteranceStyle: ttsUtteranceStyle,
 						standingInterests: [
@@ -145,7 +144,6 @@ describe.skipIf(!process.env.AGENCY_LIVE_SOCIAL)(
 							presence: "quiet",
 							foregroundBusy: false,
 							playerBusy: false,
-							todos: [],
 						},
 						AbortSignal.timeout(60_000),
 					);

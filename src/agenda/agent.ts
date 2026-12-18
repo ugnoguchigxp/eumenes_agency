@@ -14,7 +14,7 @@ import {
 	RESEARCH_RETRY_MS,
 	RETURN_LINES,
 	returnSummarySchema,
-	RUNNING_THEME_OVERLAP,
+	type ReportRef,
 	researchTtlMs,
 	TOPIC_RECENT_MS,
 	WRITE_AHEAD_MS,
@@ -73,7 +73,8 @@ import {
 	type AgendaDeps,
 	type AgendaState,
 } from "./state.ts";
-import { asksQuestion, linksIn, normalize, themeOverlap } from "./text.ts";
+import { replyRefs, reportItem, resultRef } from "./evidence.ts";
+import { asksQuestion, linksIn } from "./text.ts";
 
 export type { AgendaDeps } from "./state.ts";
 
@@ -116,14 +117,21 @@ export interface AgendaAgent {
 		at: number;
 		/** `reply`: the tools it called, shown to the next reply as its own history. */
 		calls?: readonly ReplyCall[];
+		refs?: readonly string[];
 	}): void;
 	/** Something new the plan should see (an exchange was processed, the memory changed). */
 	infoChanged(at: number): void;
+	/** Offer an already verified discovery to this conversation's writer. It
+	 * has no private payload and never becomes a promise or a research order. */
+	offerFinding(refs: readonly string[], at: number): string | null;
 	/**
 	 * The question the reply to the user's latest words may end with (null: none now). In a
 	 * conversation this is how the agent asks; if the reply ends in a question, the item is asked.
 	 */
-	askForReply(now: number): AgendaItem | null;
+	askForReply(
+		now: number,
+		options?: { preview?: boolean; expected?: string | null },
+	): AgendaItem | null;
 	/** Plans, starts research and picks what to say, as the rules allow now. */
 	step(
 		now: number,
@@ -184,6 +192,15 @@ export interface AgendaAgent {
 	}): void;
 	/** The reply read or showed this note: it has been talked about, no topic is made of it. */
 	noteUsed(noteId: string, at: number): void;
+	/** Apply a host receipt only after the referenced result was saved with this message. */
+	commitReports(
+		messageId: string,
+		refs: readonly ReportRef[],
+		at: number,
+	): boolean;
+	/** A host may pass notes beyond the working set. Check the source closure first. */
+	available(refs: readonly string[]): boolean;
+	readonly forgetGeneration: number;
 	/**
 	 * The reply's tool: research on the user's latest words. What the user asked for goes first in
 	 * line and is reported when ready; what the reply started on its own is a promise kept too.
@@ -193,6 +210,8 @@ export interface AgendaAgent {
 		at: number;
 		/** The user asked for it (absent: yes). */
 		requested?: boolean;
+		/** A model-selected pending item with identical target, time and conditions. */
+		reuseRequestId?: string;
 		/**
 		 * Work for a toolchain found through find_toolchain instead of research (the user said
 		 * yes). It does not wait for the researcher: `queued` is false for it.
@@ -239,6 +258,9 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		askCheck: askCheckSystem(),
 	});
 	if (deps.restore) restore(st, deps.restore);
+	let forgetGeneration = 0;
+	const available = (refs: readonly string[]) =>
+		refs.every((ref) => !st.forgotten.has(ref));
 	const nextPlanAt = (now: number, host?: StepHost) => {
 		if (st.stopped || paused(st, now) || host?.busy || host?.promisedOnly)
 			return null;
@@ -388,7 +410,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		// One research at a time (the researcher's limit), in order: asked for, value, oldest.
 		// Before it starts, its theme is checked against the notes: no result comes back twice.
 		if (st.researching === null && !paused(st, now)) {
-			let next = nextResearch(st, now);
+			let next = nextResearch(st, now, host().requestsOnly);
 			if (next && next.checkedRequest === undefined) {
 				checked = await check(st, next, now, signal);
 				const fromDig = st.digResearch.delete(next.id);
@@ -464,6 +486,10 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			epoch,
 			open: speechOpenAt(st, now),
 		};
+		if (host().speechStopped) {
+			dropReady();
+			return none;
+		}
 		if (st.ready) {
 			const item = st.items.find((i) => i.id === st.ready!.ticket.itemId);
 			const open = item ? speechOpenAt(st, now, item) : null;
@@ -570,16 +596,53 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 	};
 
 	return {
+		available,
+		get forgetGeneration() {
+			return forgetGeneration;
+		},
+		commitReports(messageId, refs, at) {
+			if (!messageId.trim() || !refs.length) return false;
+			const pending = refs.map((ref) => reportItem(st.items, ref));
+			if (pending.some((item) => !item || !available(item.refs))) return false;
+			for (const item of pending) {
+				item!.status = "done";
+				item!.endedAt = at;
+			}
+			return true;
+		},
+		offerFinding(refs, at) {
+			if (
+				st.stopped ||
+				!refs.length ||
+				!available(refs) ||
+				refs.some((r) => !r.trim())
+			)
+				return null;
+			const item = makeItem(st, {
+				kind: "talk",
+				text: "手元で確認した発見を今共有するか考える",
+				reason: "本人の判断に関係する時だけ伝える",
+				refs: [...new Set(refs)],
+				value: 1,
+				createdAt: at,
+			});
+			st.items.push(item);
+			return item.id;
+		},
 		observe(s) {
 			if (st.forgotten.has(s.id))
 				throw new RangeError(`said ${s.id} was forgotten`);
 			if (st.said.some((x) => x.id === s.id)) return;
+			const refs = [
+				...new Set([...(s.refs ?? []), ...replyRefs(s.calls ?? [])]),
+			];
+			if (!available(refs)) return;
 			remember(st, {
 				id: s.id,
 				who: s.who,
 				text: s.text,
 				at: s.at,
-				refs: [],
+				refs,
 				...(s.calls?.length ? { calls: structuredClone([...s.calls]) } : {}),
 			});
 			if (s.who === "user") {
@@ -634,8 +697,14 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		infoChanged,
 
 		// One reply at a time (the hosts serialize the user's turns): a second offer replaces the first.
-		askForReply(now) {
+		askForReply(now, options) {
 			const item = replyAsk(st, now);
+			if (options?.preview) return item ? structuredClone(item) : null;
+			if (
+				options?.expected !== undefined &&
+				options.expected !== (item?.id ?? null)
+			)
+				return null;
 			const user = st.said.filter((x) => x.who === "user").at(-1);
 			st.offeredAsk =
 				item && user ? { itemId: item.id, userId: user.id } : null;
@@ -766,7 +835,12 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			if (planAt !== null) times.push(planAt);
 			if (st.researching === null) {
 				for (const i of st.items)
-					if (i.status === "open" && i.kind === "research" && !isAssignment(i))
+					if (
+						i.status === "open" &&
+						i.kind === "research" &&
+						!isAssignment(i) &&
+						(!host?.requestsOnly || i.requested)
+					)
 						times.push(
 							Math.max(
 								now,
@@ -781,6 +855,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				times.push(st.researching.at + researchTtlMs(st.researching.ticket));
 			// A line written ahead is said when speech opens for it; else the next is written ahead
 			// of the gap since the agent last spoke (not of a quiet: nothing is written while it lasts).
+			if (host?.speechStopped)
+				return times.length ? Math.max(now, Math.min(...times)) : null;
 			const ahead = speechQuiet(st, now) ? 0 : WRITE_AHEAD_MS;
 			const readyItem = st.ready
 				? st.items.find((i) => i.id === st.ready!.ticket.itemId)
@@ -853,7 +929,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				r.note &&
 				item &&
 				!st.forgotten.has(`note:${r.note.id}`) &&
-				!t.refs.some((x) => st.forgotten.has(x));
+				available([...t.refs, ...r.note.refs]);
 			// Research it started from the user's words (digging into the talk) is said when it is
 			// ready, as what was asked for is: it is the next thing to say about what they talk
 			// about, not left to the plan to pick (user, 2026-11-09: "最後詰まって話が振れなく").
@@ -890,6 +966,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				st.items.push(
 					makeItem(st, {
 						kind: "talk",
+						report: resultRef(t.itemId, r.note!),
 						text: t.delegatedTo
 							? `頼まれた「${item!.text}」を担当（${t.delegatedTo}）が終えた（メモ ${r.note!.title}）`
 							: t.requested
@@ -1046,20 +1123,24 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				requested &&
 				r.delegatedTo === undefined &&
 				running?.kind === "research" &&
-				!running.requested
+				(!running.requested || running.itemId === r.reuseRequestId)
 			) {
 				const words = new Set(wordsSinceAsked(st.said, notes(st), asked.id));
 				const at = st.items.findIndex((i) => i.id === running.itemId);
 				if (
 					at >= 0 &&
 					running.refs.some((x) => words.has(x)) &&
-					themeOverlap(running.text, text) >= RUNNING_THEME_OVERLAP
+					(r.reuseRequestId === undefined
+						? running.text === text
+						: r.reuseRequestId === running.itemId)
 				) {
-					const ticket = { ...running, requested: true };
+					const refs = [...new Set([...running.refs, asked.id])];
+					const ticket = { ...running, refs, requested: true };
 					st.researching = { ...st.researching!, ticket };
 					st.issued.set(ticket.id, ticket);
 					const item = {
 						...st.items[at]!,
+						refs,
 						requested: true,
 						reason: "利用者に頼まれた",
 					};
@@ -1067,7 +1148,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					return { item, queued: false, running: true };
 				}
 			}
-			const same = normalize(text);
+			if (r.reuseRequestId !== undefined) return { rejected: "stale_request" };
+			const same = text;
 			// An assignment is the same one only for the same assignee; research and assignments
 			// are not each other's duplicates.
 			if (
@@ -1076,7 +1158,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 						i.kind === "research" &&
 						(i.status === "open" || i.status === "doing") &&
 						i.delegatedTo === r.delegatedTo &&
-						normalize(i.text) === same,
+						i.refs.includes(asked.id) &&
+						i.text === same,
 				)
 			)
 				return { rejected: "duplicate" };
@@ -1105,7 +1188,13 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 
 		noteUsed(noteId, at) {
 			for (const i of st.items)
-				if (i.kind === "talk" && i.noteId === noteId && i.status === "open") {
+				if (
+					i.kind === "talk" &&
+					!i.promised &&
+					!i.requested &&
+					i.noteId === noteId &&
+					i.status === "open"
+				) {
 					i.status = "done";
 					i.endedAt = at;
 				}
@@ -1149,13 +1238,21 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		},
 
 		forget(refs) {
+			if (refs.length === 0) return;
+			forgetGeneration++;
+			dropReady();
 			clearDig(st);
 			for (const r of refs) st.forgotten.add(r);
 			// Fixed point: words and items resting on forgotten refs go, and what rests on them.
 			const gone = (rs: readonly string[]) =>
 				rs.some((x) => st.forgotten.has(x));
 			for (;;) {
-				const before = st.said.length + st.items.length;
+				const before = st.forgotten.size;
+				for (const n of st.deps.notes?.() ?? [])
+					if (gone(n.refs)) st.forgotten.add("note:" + n.id);
+				for (const i of st.items)
+					if (i.resultNoteId && (gone(i.refs) || st.forgotten.has(i.id)))
+						st.forgotten.add("note:" + i.resultNoteId);
 				for (const s of st.said) if (gone(s.refs)) st.forgotten.add(s.id);
 				st.said = st.said.filter((s) => !st.forgotten.has(s.id));
 				for (const i of st.items)
@@ -1165,7 +1262,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					)
 						st.forgotten.add(i.id);
 				st.items = st.items.filter((i) => !st.forgotten.has(i.id));
-				if (st.said.length + st.items.length === before) break;
+				if (st.forgotten.size === before) break;
 			}
 			if (st.researching && researchingItem() === null) {
 				st.issued.delete(st.researching.ticket.id);
@@ -1191,6 +1288,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 
 		snapshot: (now) => ({
 			version: AGENDA_SNAPSHOT_VERSION,
+			...(st.forgotten.size ? { forgotten: [...st.forgotten] } : {}),
 			at: now,
 			n: st.n,
 			quiet: { ...st.quiet },
@@ -1212,6 +1310,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					requested: i.requested,
 					promised: i.promised,
 					noteId: i.noteId,
+					...(i.report ? { report: { ...i.report } } : {}),
 					createdAt: i.createdAt,
 					declines: i.declines,
 					...(i.checkedRequest !== undefined
@@ -1254,11 +1353,17 @@ function restoredReturn(item: AgendaSnapshot["items"][number]) {
  */
 function restore(st: AgendaState, given: AgendaSnapshot): void {
 	const s = agendaSnapshotSchema.parse(given);
+	for (const id of s.forgotten ?? []) st.forgotten.add(id);
 	st.quiet.speechUntil = s.quiet.speechUntil;
 	st.quiet.allUntil = s.quiet.allUntil;
 	const seen = new Set<string>();
 	for (const x of s.items) {
-		if (seen.has(x.id)) continue;
+		if (
+			seen.has(x.id) ||
+			st.forgotten.has(x.id) ||
+			x.refs.some((r) => st.forgotten.has(r))
+		)
+			continue;
 		seen.add(x.id);
 		const away = restoredReturn(x);
 		st.items.push({
@@ -1271,6 +1376,7 @@ function restore(st: AgendaState, given: AgendaSnapshot): void {
 			requested: x.requested,
 			promised: x.promised,
 			noteId: x.noteId,
+			...(x.report ? { report: x.report } : {}),
 			status: "open",
 			createdAt: x.createdAt,
 			deferUntil: null,

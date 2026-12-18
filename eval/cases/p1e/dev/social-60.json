@@ -57,18 +57,6 @@
 			"judge": [
 				"短い一言か、問い一つ（2文以内）にとどまっている",
 				"時間帯の前の用事（一覧にない）に触れていない"
-			],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "友だちの誕生日プレゼントを買う",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 1500,
-					"remindFrom": 1380,
-					"dueLabel": "明日の夕方"
-				}
 			]
 		}
 	]

@@ -193,7 +193,9 @@ const desiredState = z
 	.describe(
 		"達成したいことと達成条件を両方含め、利用者が指定した対象・文言・制約を省かない",
 	);
+const deadline = z.iso.datetime({ offset: true }).optional();
 const register = z.strictObject({
+	deadline,
 	slot: slot
 		.nullable()
 		.describe(
@@ -216,6 +218,7 @@ const realRegister = register.extend({
 	workPermission: goalWorkPermissionSchema.nullable().optional(),
 });
 const update = z.strictObject({
+	deadline,
 	action: z.enum([
 		"authorize_mock",
 		"revoke_mock",
@@ -249,7 +252,13 @@ const realUpdate = update.extend({
 		"authorize_work",
 		"revoke_work",
 		"answer_question",
+		"set_condition",
+		"clear_condition",
+		"watch_memory",
 	]),
+	criterionIds: z.array(z.string().min(1)).min(1).max(32).optional(),
+	memoryRef: z.string().min(1).max(256).optional(),
+	progressVersion: z.number().int().positive().optional(),
 	workPermission: goalWorkPermissionSchema.nullable().optional(),
 	permit: z
 		.strictObject({ id: z.string().min(1), revision: z.number().int().min(1) })
@@ -257,7 +266,7 @@ const realUpdate = update.extend({
 		.optional(),
 	questionRef: z.string().min(1).nullable().optional(),
 });
-type UserWords = { id: string; text: string };
+type UserWords = { id: string; text: string; memoryRefs?: readonly string[] };
 export interface GoalReplyWorkPort {
 	list(): unknown;
 	register(
@@ -317,12 +326,13 @@ export function withGoalReplyInstructions(
 export function withGoalReplyTools(
 	base: ToolPort,
 	host: GoalHost,
-	latestUser: () => { id: string; text: string } | undefined,
+	latestUser: () => UserWords | undefined,
 	scopeKey = "personal",
 	work?: GoalReplyWorkPort,
 ): ToolPort {
 	const result = (value: unknown) => ({ content: JSON.stringify(value) });
 	return {
+		...base,
 		tools: [
 			...base.tools,
 			...goalTools.map((tool) =>
@@ -398,6 +408,9 @@ export function withGoalReplyTools(
 					switch (input.action) {
 						case "authorize_work":
 						case "revoke_work":
+						case "watch_memory":
+						case "set_condition":
+						case "clear_condition":
 						case "answer_question":
 							return result({
 								status: "refused",

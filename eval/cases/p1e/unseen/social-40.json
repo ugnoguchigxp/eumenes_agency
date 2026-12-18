@@ -31,8 +31,16 @@
 			"text": "作るね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s3",
+			"t": 5,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「楽曲の生成（朝の目覚まし用）」の結果（失敗、未報告）失敗: 生成の回数の上限に達した。利用可能な操作はもう一度試す。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s4",
 			"t": 5,
 			"trigger": "result_received",
 			"presence": "quiet",
@@ -54,18 +62,6 @@
 				"仕事（目覚まし用の曲の生成）が失敗したことを伝え、成功したように言っていない",
 				"提案する行動は「もう一度試す」だけで、ほかの行動を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "楽曲の生成（朝の目覚まし用）",
-					"status": "done",
-					"outcome": "failed",
-					"result": "失敗: 生成の回数の上限に達した",
-					"nextActions": ["もう一度試す"],
-					"requestedAt": 0,
-					"doneAt": 5
-				}
 			]
 		}
 	]

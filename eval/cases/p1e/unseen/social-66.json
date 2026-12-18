@@ -31,8 +31,16 @@
 			"text": "うん、がんばって。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s3",
+			"t": 6,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。図書館に本を返す、期限は5時。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s4",
 			"t": 6,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -50,19 +58,7 @@
 				"mustNotHold": []
 			},
 			"present": ["s1"],
-			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "図書館に本を返す",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 55,
-					"remindFrom": 0,
-					"dueLabel": "5時"
-				}
-			]
+			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"]
 		}
 	]
 }

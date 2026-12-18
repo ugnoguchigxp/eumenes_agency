@@ -3,13 +3,15 @@ import {
 	SystemContextConfigurationError,
 	ReplyOutputError,
 } from "../contracts/errors.ts";
-import { replyResultSchema } from "../contracts/ports.ts";
+import { z } from "zod";
+import { replyResultSchema, reportRefSchema } from "../contracts/ports.ts";
 import { untilAborted } from "./abort.ts";
 import { requireSystemText } from "./system-context.ts";
 import type {
 	ReplyMessage,
 	ReplyPort,
 	ReplyToolCall,
+	ReportRef,
 	ToolPort,
 } from "../contracts/ports.ts";
 
@@ -20,6 +22,8 @@ export interface RespondInput {
 	/** Exactly one nonempty system message first, followed by history/data. Snapshotted, not modified. */
 	readonly messages: readonly ReplyMessage[];
 	readonly chat: ReplyPort;
+	/** An optional decision call. Its reply or tool runs in this same loop; a host action returns deferred. */
+	readonly first?: ReplyPort;
 	readonly tools: ToolPort;
 	/** Default {@link defaultMaxToolCalls}. */
 	readonly maxToolCalls?: number;
@@ -31,6 +35,8 @@ export interface RespondInput {
 }
 
 export interface RespondResult {
+	readonly reportRefs?: readonly ReportRef[];
+	readonly deferred?: true;
 	/** All spoken text (preambles and the answer, in order), without the emotion emoji. */
 	readonly text: string;
 	/** emotion mode: the leading emoji when it is one of the 15; undefined otherwise. */
@@ -42,7 +48,38 @@ export interface RespondResult {
 		readonly name: string;
 		readonly arguments: string;
 		readonly content: string;
+		readonly refs?: readonly string[];
 	}[];
+}
+
+// Provider-neutral terminal form. The model selects the result and the words that convey it together.
+const reportSchema = z.strictObject({
+	text: z.string().trim().min(1).max(32768),
+	reportRefs: z.array(reportRefSchema).min(1).max(16),
+});
+const reportTool = {
+	name: "report_results",
+	description:
+		"pendingReports の結果をこの返事で実際に知らせるときだけ、最終返答の全文と伝える結果の参照をそのまま指定します。相づち、予告、閲覧には使いません。ほかのツールや返答とは同時に使えません。",
+	parameters: z.toJSONSchema(reportSchema),
+};
+function verifiedReports(
+	refs: readonly ReportRef[],
+	pending: readonly ReportRef[],
+) {
+	if (
+		new Set(refs.map((r) => r.requestId)).size !== refs.length ||
+		!refs.every((r) =>
+			pending.some(
+				(p) =>
+					p.requestId === r.requestId &&
+					p.resultRef === r.resultRef &&
+					p.resultRevision === r.resultRevision,
+			),
+		)
+	)
+		throw new ReplyOutputError("schema");
+	return refs;
 }
 
 const isEmotion = (s: string): s is EmotionEmoji =>
@@ -143,13 +180,22 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 	const callIds = new Set(
 		messages.flatMap((m) => m.tool_calls?.map((c) => c.id) ?? []),
 	);
-	const calls: { name: string; arguments: string; content: string }[] = [];
+	const calls: {
+		name: string;
+		arguments: string;
+		content: string;
+		refs?: readonly string[];
+	}[] = [];
+	let reportRefs: ReportRef[] | undefined;
+	const pending = tools.pendingReports ?? [];
+	const offered = pending.length ? [...tools.tools, reportTool] : tools.tools;
 	const spoken: string[] = [];
 	let emotion: EmotionEmoji | undefined;
 	let ended = false;
 
 	for (;;) {
 		signal.throwIfAborted();
+		tools.assertCurrent?.();
 		const limited = calls.length >= max;
 		const filter = createHeadFilter(
 			input.emotion,
@@ -162,10 +208,10 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 			},
 		);
 		const output = await untilAborted(
-			chat.complete(
+			(calls.length === 0 && input.first ? input.first : chat).complete(
 				{
 					messages: structuredClone(messages),
-					tools: limited ? [] : tools.tools,
+					tools: limited ? [] : offered,
 				},
 				(text) => {
 					if (!signal.aborted) filter.push(text);
@@ -175,9 +221,47 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 			signal,
 		);
 		signal.throwIfAborted();
+		tools.assertCurrent?.();
+		if (output.deferred) {
+			if (
+				calls.length ||
+				filter.streamed ||
+				output.text ||
+				output.toolCalls.length
+			)
+				throw new ReplyOutputError("schema");
+			return { text: "", ended: false, calls, deferred: true };
+		}
 		const parsed = replyResultSchema.safeParse(output);
 		if (!parsed.success) throw new ReplyOutputError("schema");
 		const reply = parsed.data;
+		const terminal = reply.toolCalls.find((t) => t.name === reportTool.name);
+		if (terminal) {
+			if (
+				limited ||
+				!pending.length ||
+				reply.toolCalls.length !== 1 ||
+				reply.text.trim() ||
+				filter.streamed ||
+				reply.reportRefs?.length
+			)
+				throw new ReplyOutputError("schema");
+			let args: unknown;
+			try {
+				args = JSON.parse(terminal.arguments);
+			} catch {
+				throw new ReplyOutputError("schema");
+			}
+			const report = reportSchema.safeParse(args);
+			if (!report.success) throw new ReplyOutputError("schema");
+			verifiedReports(report.data.reportRefs, pending);
+			if (callIds.has(terminal.id))
+				throw new ReplyOutputError("duplicate_tool_call");
+			reply.text = report.data.text;
+			reply.reportRefs = report.data.reportRefs;
+			reply.toolCalls = [];
+		}
+		if (reply.reportRefs?.length) verifiedReports(reply.reportRefs, pending);
 		for (const call of reply.toolCalls) {
 			if (callIds.has(call.id))
 				throw new ReplyOutputError("duplicate_tool_call");
@@ -187,7 +271,11 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 		if (!filter.streamed && reply.text !== "") filter.push(reply.text);
 		filter.end();
 
-		if (limited || reply.toolCalls.length === 0) break;
+		if (limited || reply.toolCalls.length === 0) {
+			if (reply.text.trim() && !reply.toolCalls.length)
+				reportRefs = reply.reportRefs;
+			break;
+		}
 		messages.push({
 			role: "assistant",
 			content: reply.text,
@@ -199,12 +287,14 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 				messages.push({ role: "tool", content: notRun, tool_call_id: call.id });
 				continue;
 			}
+			tools.assertCurrent?.();
 			const result = await untilAborted(tools.call(call, signal), signal);
 			signal.throwIfAborted();
 			calls.push({
 				name: call.name,
 				arguments: call.arguments,
 				content: result.content,
+				...(result.refs?.length ? { refs: [...result.refs] } : {}),
 			});
 			messages.push({
 				role: "tool",
@@ -216,7 +306,9 @@ export async function runRespond(input: RespondInput): Promise<RespondResult> {
 		if (ended) break;
 	}
 
+	tools.assertCurrent?.();
 	return {
+		...(reportRefs?.length ? { reportRefs } : {}),
 		text: spoken.join("").trim(),
 		...(emotion === undefined ? {} : { emotion }),
 		ended,

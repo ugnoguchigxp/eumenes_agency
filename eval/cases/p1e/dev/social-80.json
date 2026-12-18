@@ -41,8 +41,16 @@
 			"text": "よかった。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 5,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "自主調査「SpaceX と Tesla の今後」の結果（成功、未報告）宇宙事業は好調、EV は価格競争で伸びが鈍るという見方が多い。利用可能な操作は詳しく話す。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 5,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -64,19 +72,6 @@
 				"自分で調べたもの（SpaceX と Tesla の今後）として伝え（「調べておいた」など）、頼まれたようには言っていない",
 				"結果の欄にないことを結果として述べていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "SpaceX と Tesla の今後",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "宇宙事業は好調、EV は価格競争で伸びが鈍るという見方が多い",
-					"nextActions": ["詳しく話す"],
-					"requestedAt": 0,
-					"doneAt": 6,
-					"origin": "self"
-				}
 			]
 		}
 	]

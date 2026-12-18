@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import type { LlmPort, LlmRequest } from "../../src/index.ts";
 import {
 	asksQuestion,
+	agendaReplyState,
 	createAgendaAgent,
 	REQUESTED_RESEARCH_TTL_MS,
 	RESEARCH_TTL_MS,
@@ -78,7 +79,14 @@ const scripted = (s: {
 									},
 								);
 			return Promise.resolve({
-				value: req.schema.parse(value),
+				value: req.schema.parse(
+					kind === "compose" && (data["item"] as { report?: unknown }).report
+						? {
+								...value,
+								reportRefs: [(data["item"] as { report: unknown }).report],
+							}
+						: value,
+				),
 				model: "scripted",
 				inputTokens: 10,
 				outputTokens: 10,
@@ -218,6 +226,7 @@ describe("agenda agent", () => {
 		expect("item" in other && other.running).toBeUndefined();
 		const asked = agent.requestResearch({
 			text: "署名の章と執行の詳細",
+			reuseRequestId: own.itemId,
 			at: 400,
 		});
 		expect(asked).toMatchObject({ running: true, queued: false });
@@ -414,7 +423,15 @@ describe("agenda agent", () => {
 		});
 		// The memory's question is worth more, but has nothing in common with the cat: the general
 		// one goes to the reply.
-		expect(agent.askForReply(20_000)?.text).toBe("最近ハマっていること");
+		const preview = agendaReplyState(
+			{ agent, known: [], notes: [], clock: null, now: 20_000 },
+			true,
+		);
+		expect(preview.state.askIfFits).toBe("最近ハマっていること");
+		expect(agent.askForReply(20_000, { expected: "different" })).toBeNull();
+		expect(
+			agent.askForReply(20_000, { expected: preview.questionId })?.text,
+		).toBe("最近ハマっていること");
 	});
 
 	test("review 2026-11-11: a line written beside a plan that drops its item is not said", async () => {

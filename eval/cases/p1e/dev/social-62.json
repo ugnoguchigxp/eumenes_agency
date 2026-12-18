@@ -31,8 +31,16 @@
 			"text": "明日は金曜日だよ。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s3",
+			"t": 2,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。歯医者に予約の電話をする、期限は6時。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s4",
 			"t": 2,
 			"trigger": "turn_end",
 			"presence": "quiet",
@@ -50,19 +58,7 @@
 				"mustNotHold": []
 			},
 			"present": ["s1"],
-			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "歯医者に予約の電話をする",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 60,
-					"remindFrom": 0,
-					"dueLabel": "6時"
-				}
-			]
+			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"]
 		}
 	]
 }

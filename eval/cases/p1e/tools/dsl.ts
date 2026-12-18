@@ -67,8 +67,6 @@ export interface OppIn {
 	topics?: { id: string; text: string }[];
 	/** Social cases: host-supplied current context (season, weather, news), shown to B1h only. */
 	ambient?: { id: string; text: string }[];
-	/** Social cases: host work items at this opportunity (shown to B1h only). */
-	todos?: import("../../../contracts.ts").CaseTodo[];
 	/** Emotion cases: the feelings that fit a speak here (scored for B1h without the judge). */
 	feelOk?: import("../../../../src/contracts/emotion.ts").EmotionName[];
 	/**
@@ -236,7 +234,6 @@ export function build(def: CaseDef): Case {
 			...(it.judgeTool ? { judgeTool: it.judgeTool } : {}),
 			...(it.topics ? { topics: it.topics } : {}),
 			...(it.ambient ? { ambient: it.ambient } : {}),
-			...(it.todos ? { todos: it.todos } : {}),
 			...(it.feelOk ? { feelOk: it.feelOk } : {}),
 		});
 	}

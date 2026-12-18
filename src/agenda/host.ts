@@ -14,10 +14,12 @@ import type {
 	NoteRef,
 	QuietScope,
 	ReplyCall,
+	ReportRef,
 	StepOutcome,
 } from "./contracts.ts";
 import type { ExtractSaid } from "./extract.ts";
 import {
+	currentReports,
 	createAgendaReplyTools,
 	notesMentioned,
 	type AgendaNoteText,
@@ -28,6 +30,8 @@ export type AgendaHostEvent =
 	| { readonly type: "user"; readonly text: string }
 	| {
 			readonly type: "reply";
+			readonly messageId?: string;
+			readonly reportRefs?: readonly ReportRef[];
 			readonly text: string;
 			readonly latencyMs: number;
 			/** The feeling the reply is said with (its leading emoji, removed from the text). */
@@ -39,6 +43,8 @@ export type AgendaHostEvent =
 	| { readonly type: "step"; readonly outcome: StepOutcome }
 	| {
 			readonly type: "speak";
+			readonly messageId?: string;
+			readonly reportRefs?: readonly ReportRef[];
 			readonly kind: "ask" | "talk";
 			readonly text: string;
 			readonly emotion: EmotionEmoji | null;
@@ -106,6 +112,7 @@ export type AgendaRecordsWriter = (input: {
 export type AgendaReplyOutput =
 	| string
 	| {
+			readonly reportRefs?: readonly ReportRef[];
 			readonly text: string;
 			readonly calls: readonly ReplyCall[];
 			readonly emotion?: EmotionEmoji | null;
@@ -230,8 +237,23 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 		}
 		let delivered = true;
 		try {
+			if (
+				t.reportRefs &&
+				!t.reportRefs.every((ref) =>
+					deps.notes
+						.list()
+						.some(
+							(n) =>
+								"note:" + n.id === ref.resultRef &&
+								(n.revision ?? String(n.at)) === ref.resultRevision &&
+								agent.available([ref.resultRef, ...n.refs]),
+						),
+				)
+			)
+				throw new Error("stale_report");
 			emit({
 				type: "speak",
+				...(t.reportRefs ? { messageId: t.id, reportRefs: t.reportRefs } : {}),
 				kind: t.itemKind,
 				text: t.utterance,
 				emotion: t.emotion,
@@ -408,6 +430,10 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 						run ? run.wrap(chat) : chat,
 					);
 					if (closed) return;
+					tools.assertCurrent?.();
+					const reports = typeof out === "string" ? [] : (out.reportRefs ?? []);
+					if (!currentReports(agent, deps.notes.list(), reports))
+						throw new Error("stale_report");
 					const {
 						text: reply,
 						calls,
@@ -415,23 +441,28 @@ export function createAgendaHost(deps: AgendaHostDeps) {
 					} = typeof out === "string"
 						? { text: out, calls: [], emotion: null }
 						: { emotion: null, ...out };
-					if (reply !== "") {
-						agent.observe({
-							id: replyId,
-							who: "reply",
-							text: reply,
-							at: now(),
-							calls,
-						});
-						for (const id of notesMentioned(reply, deps.notes.list()))
-							agent.noteUsed(id, now());
+					if (reply.trim() !== "") {
 						emit({
 							type: "reply",
+							...(reports.length
+								? { messageId: replyId, reportRefs: reports }
+								: {}),
 							text: reply,
 							latencyMs: now() - started,
 							emotion,
 							calls,
 						});
+						agent.observe({
+							id: replyId,
+							who: "reply",
+							text: reply,
+							at: now(),
+							refs: reports.map((r) => r.resultRef),
+							calls,
+						});
+						for (const id of notesMentioned(reply, deps.notes.list()))
+							agent.noteUsed(id, now());
+						if (reports.length) agent.commitReports(replyId, reports, now());
 						answered = true;
 					}
 				} catch (e) {

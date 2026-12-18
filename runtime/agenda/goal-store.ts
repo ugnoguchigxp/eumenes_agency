@@ -62,6 +62,7 @@ type GoalsRow = Omit<StoredGoal, "goalId"> & { id: string };
 export interface GoalRegistrationOptions {
 	readonly mode: GoalMode;
 	readonly startedAt: number;
+	readonly deadlineMs?: number;
 	readonly sourceRef: string | null;
 	readonly deliveryConversationId: string | null;
 }
@@ -607,6 +608,9 @@ export function createGoalStore(
 				mode: prior?.mode ?? "mock",
 				sourceRef: options?.sourceRef ?? null,
 				startedAt: options?.startedAt ?? 0,
+				...(options?.deadlineMs !== undefined
+					? { deadlineMs: options.deadlineMs }
+					: {}),
 				deliveryConversationId:
 					options?.deliveryConversationId ??
 					prior?.deliveryConversationId ??

@@ -246,6 +246,7 @@ export function composeSystem(persona: string = defaultPersona): string {
 		"",
 		dataRule,
 		"questions には、utterance で相手に聞いていることの数を書きます（聞いていなければ 0。「〜と、〜も」なら 2）。choice は、相手に選択肢から選ばせる聞き方（「AとBのどちらが」「AかBか」）なら true、自由に答えられる聞き方なら false です（「どちらへ」「どちらのご出身」のように場所を聞くのは選ばせる聞き方ではありません）。見送るときは 0 と false にします。",
+		"item.report があり、結果の要点を実際に述べたら reportRefs にその参照を一つそのまま入れます。相づち、予告、見送りには付けません。参照の ID は読み上げません。",
 		"出力は指定された JSON だけです。話すなら decline は null にします。",
 	].join("\n");
 }
@@ -519,6 +520,7 @@ export function composeData(input: ComposeInput): string {
 			kind: input.item.kind,
 			text: input.item.text,
 			reason: input.item.reason,
+			...(input.item.report ? { report: input.item.report } : {}),
 			hoursAgo: Math.round((now - input.item.createdAt) / 360_000) / 10,
 			...(input.item.requested ? { requested: true } : {}),
 			...(input.item.promised && !input.item.requested

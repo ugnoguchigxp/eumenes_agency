@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
 	defaultBudget,
 	type HostTopic,
-	type HostTodo,
 	type LlmPort,
 } from "../../src/index.ts";
 import { VirtualEumenes } from "./adapter.ts";
@@ -21,7 +20,6 @@ export function createVirtualScene(
 	const path = directory ?? mkdtempSync(join(tmpdir(), "agency-mock-flow-"));
 	const chain = new MockToolchain(bundles);
 	let topics: HostTopic[] = [];
-	let todos: HostTodo[] = [];
 	const host = new VirtualEumenes(path, llm, {
 		condition: "F",
 		tools: [chain.capability()],
@@ -33,9 +31,7 @@ export function createVirtualScene(
 		findings: true,
 		interestFormation: true,
 		hostTopics: true,
-		hostTodos: true,
 		topics: () => topics,
-		todos: () => todos,
 		budget: {
 			...defaultBudget,
 			minIntervalMs: 0,
@@ -48,9 +44,8 @@ export function createVirtualScene(
 		path,
 		host,
 		chain,
-		setViews(nextTopics: HostTopic[], nextTodos: HostTodo[]) {
+		setTopics(nextTopics: HostTopic[]) {
 			topics = nextTopics;
-			todos = nextTodos;
 		},
 		opportunity: (id: string, at: number) => ({
 			id,
@@ -60,7 +55,6 @@ export function createVirtualScene(
 			foregroundBusy: false,
 			playerBusy: false,
 			topics,
-			todos,
 		}),
 		close() {
 			host.close();

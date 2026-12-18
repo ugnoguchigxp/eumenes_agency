@@ -9,7 +9,6 @@ import type { WireInterestOp } from "../contracts/proposals.ts";
 import type {
 	AgencyState,
 	Candidate,
-	HostTodo,
 	HostTopic,
 	Observation,
 } from "../contracts/model.ts";
@@ -106,7 +105,6 @@ import {
 	interestRef,
 	memoryRef,
 	contextRef,
-	todoRef,
 	systemPrompt,
 	updatePrompt,
 	type UpdatePromptInput,
@@ -187,7 +185,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 	// Host topics (topics kept by the host's own memory) take precedence over note-based seeds.
 	const hostData = condition === "B1" || condition === "F";
 	const hostTopics = hostData && deps.hostTopics === true;
-	const hostTodos = hostData && deps.hostTodos === true;
 	const conversation =
 		condition === "F" && deps.conversationParticipation === true;
 	const emotionMode = hostData && deps.utteranceEmotion === true;
@@ -198,7 +195,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 		condition === "F" && deps.interestFormation === true;
 	const contractOptions = {
 		condition: condition === "B0" ? ("B2" as const) : condition,
-		hostTodos,
 		findings: deps.findings === true,
 		conversationParticipation: conversation,
 		interestFormation,
@@ -362,8 +358,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 	let diagnostics: readonly string[] =
 		deps.restore?.continuity?.diagnostics ?? [];
 	let quarantined = deps.restore?.continuity?.quarantined ?? false;
-	// hostTodos: finished work items a normal reply conveyed, waiting for the host to take them.
-	let reportedTodos: { todoId: string; observationId: string }[] = [];
 	// Background calls run one at a time.
 	let tail: Promise<unknown> = Promise.resolve();
 	const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -464,8 +458,11 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 	/** Unrounded, so that two uses within the same minute still order by recency. */
 	const exactMinutesAgo = (now: number, at: number) =>
 		Math.max(0, (now - at) / 60_000);
-	// Lull talk: when each topic (memory:<id>) or interest (interest:<id>) was last delivered,
-	// from the refs of accepted speak tickets and their successful receipts.
+	// Limit both restored and new delivery metadata to current conversation references.
+	const tracksTopic = (ref: string) =>
+		ref.startsWith("memory:") ||
+		ref.startsWith("context:") ||
+		ref.startsWith("interest:");
 	const topicTickets = new Map<string, readonly string[]>();
 	const lastUsedAt = new Map<string, number>();
 	if (deps.restore?.continuity) {
@@ -473,8 +470,12 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 		for (const t of c.issued) issued.set(t.id, structuredClone(t));
 		for (const [key, o] of c.receipts)
 			receipts.set(key, ledger.get(o.id) ?? structuredClone(o));
-		for (const [id, refs] of c.topics) topicTickets.set(id, [...refs]);
-		for (const [id, at] of c.lastUsed) lastUsedAt.set(id, at);
+		for (const [id, refs] of c.topics) {
+			const current = refs.filter(tracksTopic);
+			if (current.length) topicTickets.set(id, current);
+		}
+		for (const [id, at] of c.lastUsed)
+			if (tracksTopic(id)) lastUsedAt.set(id, at);
 		for (const [id, feeling] of c.feelings) feelingByObs.set(id, feeling);
 	}
 	const timeSinceUserInput = (now: number, unitMs: number): number | null => {
@@ -505,48 +506,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 	const countsTowardQuarantine = (code: string) =>
 		code !== "aborted" && !transientCall.test(code);
 
-	/** The host's work items as the update sees them (hostTodos mode); errands are not reportable. */
-	const updateTodos = (): readonly HostTodo[] =>
-		hostTodos
-			? (deps.todos?.() ?? []).filter(
-					(x) =>
-						x.id !== "" &&
-						x.title.trim() !== "" &&
-						x.kind !== "errand" &&
-						(x.status !== "waiting" || (x.question ?? "").trim() !== ""),
-				)
-			: [];
-	/**
-	 * Keeps only reports of a finished item that was shown, conveyed by an agent reply that exists,
-	 * was presented and arrived after the item was done.
-	 */
-	const settleReportedTodos = (
-		reports: readonly { todoId: string; observationRef: string }[],
-		shown: readonly HostTodo[],
-		presented: readonly Observation[],
-	) => {
-		for (const r of reports) {
-			const todoId = r.todoId.startsWith("todo:")
-				? r.todoId.slice(5)
-				: r.todoId;
-			const todo = shown.find((x) => x.id === todoId);
-			const o = presented.find((x) => x.id === r.observationRef);
-			if (
-				!todo ||
-				todo.status !== "done" ||
-				!o ||
-				o.kind !== "exchange.adopted" ||
-				o.actor !== "agent" ||
-				(todo.doneAt !== undefined && o.occurredAt < todo.doneAt) ||
-				reportedTodos.some(
-					(x) => x.todoId === todo.id && x.observationId === o.id,
-				)
-			)
-				continue;
-			reportedTodos.push({ todoId: todo.id, observationId: o.id });
-		}
-	};
-
 	/** All outcomes of the update; the last one is the final result. */
 	const runUpdateOnce = async (
 		at: number,
@@ -561,7 +520,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			opportunity !== undefined && deps.findings === true && condition !== "B1";
 		const presented = present(batch, [], findings);
 		const keys = issuedKeys(state, due);
-		const shownTodos = hostTodos ? updateTodos() : undefined;
 		const input: UpdatePromptInput = {
 			condition,
 			now: at,
@@ -577,7 +535,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			limits,
 			minutesSinceUserInput: timeSinceUserInput(at, 60_000),
 			...(social ? { interests: deps.standingInterests ?? [] } : {}),
-			...(shownTodos ? { todos: shownTodos } : {}),
 			...(condition === "F" && hostTopics
 				? {
 						topics: deps.topics?.() ?? [],
@@ -588,14 +545,12 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 		const data = updateModelData(input);
 		const hostInput = hostInputs([
 			...tools,
-			...(input.todos ?? []),
 			...(input.topics ?? []),
 			...(input.interests ?? []),
 			...(systemContext !== "experimental"
 				? [
 						...(input.opportunity?.topics ?? []),
 						...(input.opportunity?.ambient ?? []),
-						...(input.opportunity?.todos ?? []),
 					]
 				: []),
 		]);
@@ -608,7 +563,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 				? {
 						value: systemPrompt("update", condition, {
 							...(social ? { social } : {}),
-							...(hostTodos ? { hostTodos } : {}),
 							...(interestFormation ? { interestFormation } : {}),
 						}),
 						input: { sources: [], complete: true },
@@ -784,8 +738,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 				),
 			];
 		}
-		if (shownTodos)
-			settleReportedTodos(r.value.reportedTodos ?? [], shownTodos, presented);
 		ledger.markProcessed(batch.map((o) => o.seq));
 		markIssued(keys, flags);
 		failures = 0;
@@ -929,25 +881,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 		const ambient: readonly HostTopic[] = hostTopics
 			? (opp.ambient ?? []).filter((x) => x.id !== "" && x.text.trim() !== "")
 			: [];
-		// Work reports: the host's open and done-unreported items.
-		// Errands are shown only inside their reminder window (spec/errand-design.md).
-		const todos: readonly HostTodo[] = hostTodos
-			? (opp.todos ?? []).filter(
-					(x) =>
-						x.id !== "" &&
-						x.title.trim() !== "" &&
-						(x.status !== "waiting" || (x.question ?? "").trim() !== "") &&
-						(x.kind !== "errand" ||
-							(x.remindFrom !== undefined &&
-								x.dueAt !== undefined &&
-								x.remindFrom <= opp.at &&
-								opp.at < x.dueAt)),
-				)
-			: [];
-		const doneTodos = todos.filter(
-			(x) =>
-				x.status === "done" || x.status === "waiting" || x.kind === "errand",
-		).length;
 		const findings =
 			deps.findings && condition !== "B1" ? findingIntents(state) : [];
 		// B1a (eval ablation): with no notes, still let select speak from the observations.
@@ -956,8 +889,7 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			(deps.selectWhenEmpty === true ||
 				interests.length > 0 ||
 				topics.length > 0 ||
-				ambient.length > 0 ||
-				doneTodos > 0);
+				ambient.length > 0);
 		const conversationReady =
 			conversation &&
 			ledger.all().some((o) => o.actor !== "agent" && !forgotten.has(o.id));
@@ -998,7 +930,7 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			candidates: pool,
 			findingRefs: findingRefs.shown,
 			delivered: delivered(),
-			...(social || hostTopics || hostTodos
+			...(social || hostTopics
 				? {
 						deliveredMinutesAgo: deliveredObs().map((o) =>
 							minutesAgo(opp.at, o.occurredAt),
@@ -1015,8 +947,7 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			...(interests.length > 0 ? { interests } : {}),
 			...(topics.length > 0 ? { topics } : {}),
 			...(ambient.length > 0 ? { ambient } : {}),
-			...(todos.length > 0 ? { todos } : {}),
-			...((social || hostTopics || hostTodos) && lastUsedAt.size > 0
+			...((social || hostTopics) && lastUsedAt.size > 0
 				? {
 						lastUsedMinutesAgo: new Map(
 							[...lastUsedAt].map(([ref, at]) => [
@@ -1044,7 +975,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			...formedInterests.map((x) => interestRef(x.id)),
 			...topics.map((x) => memoryRef(x.id)),
 			...ambient.map((x) => contextRef(x.id)),
-			...todos.map((x) => todoRef(x.id)),
 		]);
 		const data = {
 			...selectModelData(input),
@@ -1064,7 +994,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 			...tools,
 			...topics,
 			...ambient,
-			...todos,
 			...interests,
 		]);
 		const prompt =
@@ -1083,10 +1012,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 							...(social ? { social } : {}),
 							...(hostTopics ? { hostTopics } : {}),
 							...(interestFormation ? { interestFormation } : {}),
-							...(hostTodos ? { hostTodos } : {}),
-							...(hostTodos && todos.some((x) => x.status === "waiting")
-								? { todoQuestions: true }
-								: {}),
 							...(emotionMode ? { emotion: emotionMode } : {}),
 							...(hostTopics && tools.some((t) => !t.requiresApproval)
 								? { selfResearch: true }
@@ -1302,13 +1227,7 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 					const it = state.interests?.find((x) => x.id === ref.slice(9));
 					if (it) it.lastEngagedAt = opp.at;
 				}
-			const used = p.evidenceRefs.filter(
-				(ref) =>
-					ref.startsWith("memory:") ||
-					ref.startsWith("context:") ||
-					ref.startsWith("interest:") ||
-					ref.startsWith("todo:"),
-			);
+			const used = p.evidenceRefs.filter(tracksTopic);
 			if (p.action === "speak" && used.length > 0) {
 				topicTickets.set(ticket.id, used);
 				if (topicTickets.size > TOPIC_TICKETS_KEPT)
@@ -1608,11 +1527,6 @@ export const createAgencyRuntime = (deps: RuntimeDeps): AgencyRuntime => {
 					commitProcessedWake(r, now);
 				return { ...out, ...res };
 			});
-		},
-		takeReportedTodos() {
-			const out = reportedTodos;
-			reportedTodos = [];
-			return out;
 		},
 		recordUsage(receipt) {
 			if (

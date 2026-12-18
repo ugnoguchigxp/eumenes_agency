@@ -42,6 +42,9 @@ const quietLlm = (): { llm: LlmPort; kinds: string[] } => {
 							? { verdicts: [] }
 							: {
 									utterance: "お知らせです",
+									reportRefs: [JSON.parse(req.prompt).item.report].filter(
+										Boolean,
+									),
 									decline: null,
 									emotion: "🙂",
 									questions: 0,

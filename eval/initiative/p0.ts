@@ -666,7 +666,6 @@ export async function runP0(cfg: RunConfig) {
 			persona: fixtureSettings.persona,
 			llm,
 			topics: () => [],
-			todos: () => [],
 			tools: c.extraTools === "approval" ? [...tools, approvalTool] : tools,
 			...(restore ? { restore } : {}),
 		});
@@ -802,7 +801,6 @@ export async function runP0(cfg: RunConfig) {
 						playerBusy: false,
 						speechAllowed: step.speechAllowed ?? true,
 						topics: [],
-						todos: [],
 					},
 					controller.signal,
 				);

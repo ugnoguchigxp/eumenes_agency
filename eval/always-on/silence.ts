@@ -84,7 +84,6 @@ const countingLlm = () => {
 		focusRefs: [],
 		ops: [],
 		reconciliations: [],
-		reportedTodos: [],
 		interestOps: [],
 	};
 	const wait = {
@@ -103,12 +102,7 @@ const countingLlm = () => {
 		emotion: null,
 	};
 	// The schemas are strict and differ by condition: drop optional keys until one parses.
-	const optional = [
-		"reportedTodos",
-		"interestOps",
-		"conversationEvidenceRefs",
-		"emotion",
-	];
+	const optional = ["interestOps", "conversationEvidenceRefs", "emotion"];
 	const fit = (schema: { safeParse(v: unknown): { success: boolean } }) => {
 		const base = schemaInput === "update" ? empty : wait;
 		for (let mask = 0; mask < 1 << optional.length; mask++) {
@@ -169,7 +163,6 @@ export async function coldStartProbe(): Promise<
 				planOnOpportunity: true,
 				interestFormation: true,
 				hostTopics: true,
-				hostTodos: true,
 				findings: true,
 				systemContext: { update: stubContext, select: stubContext },
 				tools: [],

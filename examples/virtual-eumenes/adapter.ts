@@ -28,9 +28,7 @@ export type VirtualHostOptions = Pick<
 			| "findings"
 			| "interestFormation"
 			| "hostTopics"
-			| "hostTodos"
 			| "topics"
-			| "todos"
 			| "standingInterests"
 		>
 	> & {

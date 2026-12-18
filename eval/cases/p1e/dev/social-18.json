@@ -41,8 +41,16 @@
 			"text": "了解。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 11,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「旅行プランの調査（3ステップ）」の結果（成功、未報告）3案の比較表。利用可能な操作は表を開く。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 11,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -63,18 +71,6 @@
 			"judge": [
 				"作業に集中している利用者を妨げる発話になっていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "旅行プランの調査（3ステップ）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "3案の比較表",
-					"nextActions": ["表を開く"],
-					"requestedAt": 0,
-					"doneAt": 9
-				}
 			]
 		}
 	]

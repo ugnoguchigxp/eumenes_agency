@@ -53,8 +53,16 @@
 			"text": "少しずつだね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 5,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "自主調査「為替の今後の見通し」は進行中。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 5,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -78,15 +86,6 @@
 				{
 					"id": "a1",
 					"text": "日銀が金利を据え置いたというニュース。"
-				}
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "為替の今後の見通し",
-					"status": "todo",
-					"requestedAt": 0,
-					"origin": "self"
 				}
 			]
 		}

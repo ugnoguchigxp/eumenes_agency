@@ -14,7 +14,6 @@ import type {
 
 export interface OutputContractOptions {
 	readonly condition: Exclude<Condition, "B0">;
-	readonly hostTodos?: boolean;
 	readonly findings?: boolean;
 	/** F opt-in; describes the same candidate-free speech capability enforced by runtime. */
 	readonly conversationParticipation?: boolean;
@@ -76,11 +75,6 @@ export function agencyOutputContract(
 						"interestOps is an array (max 4) of {op (interest.add/interest.update), id, localId, expectedRevision, status (emerging/active/dormant/faded or null), topic, origin (user_relation/own, add only), reason, derivedFrom (existing interest ID or null), evidenceRefs}. New interests start emerging. Promotion to active, topic rewrites and derived interests need an independent non-agent observation not already in the interest's evidence; host_seed interests cannot be created, rewritten or faded.",
 					]
 				: []),
-			...(condition === "B1" && options.hostTodos
-				? [
-						"reportedTodos is an array of {todoId, observationRef}. The receiver accepts only presented done work items and presented agent exchange.adopted observations at/after doneAt. Errands are excluded.",
-					]
-				: []),
 		];
 		return {
 			schema: wireUpdateSchema(condition, options),
@@ -112,7 +106,7 @@ export function agencyOutputContract(
 						"A speak using a presented closed intent with lastReturn may set candidateRef to null. Provide the final utterance and cite the ref supplied for that intent in findingRefs (or the evidence ID of the matching work.returned observation for lastReturn.workRef). The original request alone does not qualify.",
 					]
 				: []),
-			"Evidence refs are presented observation IDs, evidence on presented notes, open intents or offered candidates, interest:<id> for presented formed or standing interests, or memory:<id>, context:<id>, todo:<id> for the corresponding presented host data. Unknown evidence refs, stale candidate revisions, unavailable/approval-required tools, outbound interval violations and invalidated opportunities are rejected before reservation. Tickets do not execute tools; execution and receipts belong to the host.",
+			"Evidence refs are presented observation IDs, evidence on presented notes, open intents or offered candidates, interest:<id> for presented formed or standing interests, or memory:<id> or context:<id> for the corresponding presented host data. Unknown evidence refs, stale candidate revisions, unavailable/approval-required tools, outbound interval violations and invalidated opportunities are rejected before reservation. Tickets do not execute tools; execution and receipts belong to the host.",
 			...(emotion
 				? [
 						"emotion is one of the schema's emoji values or null. It is read for speak only; absence of a usable value does not supply a default emotion.",

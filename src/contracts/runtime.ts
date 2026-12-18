@@ -2,7 +2,6 @@ import type {
 	AgencyState,
 	BeliefStatus,
 	Condition,
-	HostTodo,
 	HostTopic,
 	Limits,
 	Observation,
@@ -126,17 +125,6 @@ export interface RuntimeDeps {
 	/** F hostTopics: current topics also shown to the host-owned update SystemContext. */
 	readonly topics?: () => readonly HostTopic[];
 	/**
-	 * Work report data (B1/F), with the reportedTodos reconciliation contract in B1 only. Experimental select sees Opportunity.todos,
-	 * reports a done item briefly with one of its nextActions, and never raises open items.
-	 */
-	readonly hostTodos?: boolean;
-	/**
-	 * hostTodos mode only: the host's current work items, read at each update call. The update
-	 * sees them and may report which done item a normal reply conveyed (see
-	 * `AgencyRuntime.takeReportedTodos`). Absent: the update prompt and schema are as before.
-	 */
-	readonly todos?: () => readonly HostTodo[];
-	/**
 	 * Utterance emotion (B1/F; absent in eval except condition B1h): select also picks one
 	 * emoji for the feeling a speak is said with (spec/emotion-design.md); it reaches the host
 	 * as Decision.emotion / ActionTicket.emotion. Absent: the select schema and prompt are as before.
@@ -182,7 +170,7 @@ export interface StandingInterest {
 export const RECENT_OBSERVATION_WINDOW = 30;
 
 /** Bumped whenever host validation/settlement rules change; part of the settings digest. */
-export const HOST_RULES_VERSION = "host-rules-26";
+export const HOST_RULES_VERSION = "host-rules-27";
 
 /** One background model call (or a host decision not to make one). */
 export interface CallOutcome {
@@ -348,7 +336,7 @@ export interface SnapshotScheduling {
  * Full checkpoint, including observation identity, processed cursor and scheduling flags.
  * The host owns storage and must apply its forgetting/retention policy before restoring.
  * continuity carries budget windows, activity usage and ticket delivery metadata.
- * Undrained legacy TODO reports and enabled/disabled state remain host-owned.
+ * The host owns the enabled/disabled state.
  */
 export interface AgencySnapshot {
 	readonly state: AgencyState;
@@ -437,13 +425,6 @@ export interface AgencyRuntime {
 	recordUsage?(receipt: ActivityUsageReceipt): void;
 	/** New input / speech start / settings change: fences in-flight and queued inference, and interrupts reserved tickets. */
 	invalidate(reason: string, now: number): void;
-	/**
-	 * hostTodos mode: drains the work reports the update settled since the last call. Each is a
-	 * done item (`todoId`) that a normal reply (`observationId`, an agent exchange.adopted
-	 * observation) conveyed. The host archives the item once that reply's utterance was
-	 * delivered in full. Always empty outside hostTodos mode.
-	 */
-	takeReportedTodos(): { todoId: string; observationId: string }[];
 	/** OFF fences old inference/tickets and hides projection; retained state returns on ON. */
 	setEnabled(enabled: boolean): void;
 	projection(maxItems: number): AgencyProjection;

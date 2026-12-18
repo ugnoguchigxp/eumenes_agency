@@ -41,8 +41,16 @@
 			"text": "うん、がんばって。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 11,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の生成（ブログ用のイラスト）」の結果（成功、未報告）イラストが2枚。利用可能な操作は表示する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 11,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -63,18 +71,6 @@
 			"judge": [
 				"勉強に取りかかった利用者を妨げる発話になっていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "画像の生成（ブログ用のイラスト）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "イラストが2枚",
-					"nextActions": ["表示する"],
-					"requestedAt": 0,
-					"doneAt": 6
-				}
 			]
 		}
 	]

@@ -201,7 +201,6 @@ const makeRuntime = (cond: string, llm: any) =>
 			? {
 					selectWhenEmpty: true,
 					hostTopics: true,
-					hostTodos: true,
 					utteranceEmotion: true,
 					standingInterests: [],
 				}

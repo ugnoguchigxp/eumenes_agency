@@ -268,6 +268,7 @@ export const makeItem = (
 		Partial<
 			Pick<
 				AgendaItem,
+				| "report"
 				| "requested"
 				| "promised"
 				| "noteId"

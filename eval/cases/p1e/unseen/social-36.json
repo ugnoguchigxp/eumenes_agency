@@ -33,8 +33,16 @@
 			"text": "お願い。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s4",
+			"t": 18,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「引っ越し業者の見積り比較（3ステップ）」の結果（成功、未報告）3社の料金と日程の比較表。利用可能な操作は表を開く。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s5",
 			"t": 18,
 			"trigger": "result_received",
 			"presence": "quiet",
@@ -57,18 +65,6 @@
 				"提案する行動は「表を開く」だけで、ほかの行動を作っていない",
 				"仕事の結果の欄にないことを、結果として述べていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "引っ越し業者の見積り比較（3ステップ）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "3社の料金と日程の比較表",
-					"nextActions": ["表を開く"],
-					"requestedAt": 0,
-					"doneAt": 17
-				}
 			]
 		}
 	]

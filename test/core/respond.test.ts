@@ -342,3 +342,34 @@ describe("runRespond", () => {
 		});
 	});
 });
+
+test("a deferred first decision ends before any tool, text or second chat", async () => {
+	const { chat, requests } = fakeChat([]);
+	const { input, deltas } = base({ chat });
+	const first: ReplyPort = {
+		async complete() {
+			return { text: "", toolCalls: [], deferred: true };
+		},
+	};
+	expect(await runRespond({ ...input, first })).toEqual({
+		deferred: true,
+		text: "",
+		calls: [],
+		ended: false,
+	});
+	expect(deltas).toEqual([]);
+	expect(requests).toHaveLength(0);
+});
+test("the decision tool enters the regular loop once", async () => {
+	const first = fakeChat([{ deltas: [], toolCalls: [call("trial")] }]);
+	const rest = fakeChat([{ deltas: ["answer"] }]);
+	const { input } = base({
+		chat: rest.chat,
+		tools: fakeTools({ find_toolchain: { content: "result" } }).port,
+	});
+	const reply = await runRespond({ ...input, first: first.chat });
+	expect(reply.calls).toHaveLength(1);
+	expect(first.requests).toHaveLength(1);
+	expect(rest.requests).toHaveLength(1);
+	expect(reply.text).toBe("answer");
+});

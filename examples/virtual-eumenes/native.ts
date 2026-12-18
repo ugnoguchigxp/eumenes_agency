@@ -236,7 +236,6 @@ async function main() {
 						findings: true,
 						interestFormation: true,
 						hostTopics: true,
-						hostTodos: true,
 						updateMaxOutputTokens: 2400,
 						selectMaxOutputTokens: 1000,
 						minIntervalMs: 0,

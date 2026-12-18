@@ -147,16 +147,13 @@ export async function runMockConversation() {
 			occurredAt: 0,
 			text: "部屋に植物がある暮らしは気になるけど、まだ何が合うか決めていないんだ。",
 		});
-		scene.setViews(
-			[
-				{
-					id: "topic-1",
-					text: host.memory.get("o1")!.observation.text,
-					input: { sources: ["o1"], complete: true },
-				},
-			],
-			[],
-		);
+		scene.setTopics([
+			{
+				id: "topic-1",
+				text: host.memory.get("o1")!.observation.text,
+				input: { sources: ["o1"], complete: true },
+			},
+		]);
 		scene.queueIdea();
 		const idea = await host.decide(scene.opportunity("idea", MIN));
 		if (!idea.decision.ticket) throw Error("idea not delegated");
@@ -165,20 +162,7 @@ export async function runMockConversation() {
 			throw Error("dispatch missing");
 		const returned = await chain.finish(host, dispatch.workRef, 2 * MIN);
 		if (!returned.accepted) throw Error("result not accepted");
-		scene.setViews(
-			[],
-			[
-				{
-					id: dispatch.workRef,
-					title: "会話の記録の確認",
-					status: "done",
-					requestedAt: MIN,
-					doneAt: 2 * MIN,
-					result: fixtureAnswer,
-					input: { sources: [returned.observationId], complete: true },
-				},
-			],
-		);
+		scene.setTopics([]);
 		const speech =
 			"前に話した条件だと、明るい日陰に置けて、水やりが少なめのものが合いそうだね。そこから候補を考えてみようか。";
 		scene.queueSpeech(speech, [returned.observationId]);

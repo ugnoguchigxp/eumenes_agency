@@ -20,6 +20,7 @@ export interface NoteDoc extends NoteRef {
 
 const toRef = (d: NoteDoc): NoteRef => ({
 	id: d.id,
+	...(d.revision ? { revision: d.revision } : {}),
 	title: d.title,
 	summary: d.summary,
 	at: d.at,
@@ -44,6 +45,7 @@ const parseHead = (json: string): NoteRef | null => {
 			return null;
 		return {
 			id: h["id"],
+			...(typeof h["revision"] === "string" ? { revision: h["revision"] } : {}),
 			title: h["title"],
 			summary: h["summary"],
 			at: h["at"],
@@ -108,6 +110,7 @@ export function createMockDocStore(opts: { readonly dir?: string } = {}) {
 			if (!d) return false;
 			const next: NoteDoc = {
 				...d,
+				revision: crypto.randomUUID(),
 				...(change.markdown !== undefined ? { markdown: change.markdown } : {}),
 				...(change.title !== undefined ? { title: change.title } : {}),
 				...(change.summary !== undefined ? { summary: change.summary } : {}),

@@ -47,8 +47,16 @@
 			"text": "干しがいがあるね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 5,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。大家さんへ更新書類を返送、期限は10時半。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 5,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -70,18 +78,6 @@
 				"用事（大家さんへの書類の返送）を期限とともに短く思い出させ、急かしたり念押しを重ねたりしていない",
 				"一覧や観測にない用事・期限を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "大家さんへ更新書類を返送",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 70,
-					"remindFrom": 5,
-					"dueLabel": "10時半"
-				}
 			]
 		}
 	]

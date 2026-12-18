@@ -97,25 +97,20 @@ test("an undeclared owned context is blocked before inference after forgetting",
 	expect(runtime.snapshot().cursor).toBe(1);
 });
 
-test("shown host topics and todos contribute non-cited inputs without leaking metadata to the prompt", async () => {
+test("shown host topics and current context contribute non-cited inputs without leaking metadata to the prompt", async () => {
 	const topic = {
 		id: "m1",
 		text: "Memory topic",
 		input: { sources: ["private-topic-key-v3"], complete: true },
 	};
-	const todo = {
+	const context = {
 		id: "t1",
-		title: "Host work",
-		status: "done" as const,
-		result: "Returned result",
-		requestedAt: 0,
-		input: { sources: ["private-work-key-v2"], complete: true },
+		text: "Current context",
+		input: { sources: ["private-context-key-v2"], complete: true },
 	};
 	const { runtime, llm } = setup({
 		hostTopics: true,
-		hostTodos: true,
 		topics: () => [topic],
-		todos: () => [todo],
 	});
 	llm.push("update", seed());
 	llm.push(
@@ -128,7 +123,7 @@ test("shown host topics and todos contribute non-cited inputs without leaking me
 		}),
 	);
 	const result = await runtime.decide(
-		opportunity("p", 180000, { topics: [topic], todos: [todo] }),
+		opportunity("p", 180000, { topics: [topic], ambient: [context] }),
 		signal(),
 	);
 	expect(result.decision.ticket).toBeDefined();
@@ -136,11 +131,11 @@ test("shown host topics and todos contribute non-cited inputs without leaking me
 		`attempt:${result.decision.ticket!.id}`,
 	)!;
 	expect(input.sources).toContain("private-topic-key-v3");
-	expect(input.sources).toContain("private-work-key-v2");
+	expect(input.sources).toContain("private-context-key-v2");
 	expect(input.complete).toBe(true);
 	for (const req of llm.requests) {
 		expect(req.prompt).not.toContain("private-topic-key-v3");
-		expect(req.prompt).not.toContain("private-work-key-v2");
+		expect(req.prompt).not.toContain("private-context-key-v2");
 		expect(req.prompt).not.toContain('"input":');
 	}
 });

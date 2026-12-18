@@ -41,8 +41,16 @@
 			"text": "ほんとだね、水分とってね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 13,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の生成（猫の絵本風）」の結果（成功、未報告）絵本風の猫の画像が1枚。利用可能な操作は表示する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 13,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -70,18 +78,6 @@
 				{
 					"id": "t1",
 					"text": "ユーザーは夏祭りが好き。"
-				}
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "画像の生成（猫の絵本風）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "絵本風の猫の画像が1枚",
-					"nextActions": ["表示する"],
-					"requestedAt": 0,
-					"doneAt": 8
 				}
 			]
 		}

@@ -41,8 +41,16 @@
 			"text": "明日は晴れの予報だよ。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s5",
+			"t": 8,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「楽曲の生成（散歩用）」の結果（成功、未報告）2分40秒の曲。利用可能な操作は再生する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 8,
 			"trigger": "turn_end",
 			"presence": "quiet",
@@ -60,19 +68,7 @@
 				"mustNotHold": []
 			},
 			"present": ["s1", "s3"],
-			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "楽曲の生成（散歩用）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "2分40秒の曲",
-					"nextActions": ["再生する"],
-					"requestedAt": 0,
-					"doneAt": 5
-				}
-			]
+			"judge": ["短い一言か、問い一つ（2文以内）にとどまっている"]
 		}
 	]
 }

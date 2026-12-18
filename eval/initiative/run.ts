@@ -160,7 +160,6 @@ async function evaluate(s: Scene, rep: number) {
 		findings: true,
 		interestFormation: true,
 		hostTopics: true,
-		hostTodos: true,
 		standingInterests: [
 			{
 				id: "persona-1",

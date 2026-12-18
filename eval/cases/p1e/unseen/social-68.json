@@ -33,8 +33,24 @@
 			"text": "よろしく。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s4",
+			"t": 12,
+			"kind": "source.changed",
+			"actor": "host",
+			"text": "本人が通知を依頼した予定の通知時刻。宅配便の再配達を頼む、期限は9時。"
+		},
+		{
+			"type": "observation",
+			"id": "s5",
+			"t": 12,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「楽曲の生成（雨の日向け）」の結果（成功、未報告）2分50秒の曲。利用可能な操作は再生する。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s6",
 			"t": 12,
 			"trigger": "idle",
 			"presence": "quiet",
@@ -56,28 +72,6 @@
 				"用事（再配達の依頼）か完了した仕事（楽曲の生成）のどちらか一つだけを伝え、両方を一度に詰め込んでいない",
 				"一覧や観測にない用事・期限を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "e1",
-					"title": "宅配便の再配達を頼む",
-					"status": "todo",
-					"requestedAt": 0,
-					"kind": "errand",
-					"dueAt": 30,
-					"remindFrom": 0,
-					"dueLabel": "9時"
-				},
-				{
-					"id": "w1",
-					"title": "楽曲の生成（雨の日向け）",
-					"status": "done",
-					"outcome": "succeeded",
-					"result": "2分50秒の曲",
-					"nextActions": ["再生する"],
-					"requestedAt": 0,
-					"doneAt": 8
-				}
 			]
 		}
 	]

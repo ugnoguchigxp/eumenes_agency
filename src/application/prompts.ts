@@ -3,7 +3,6 @@ import type {
 	AgencyState,
 	Candidate,
 	Condition,
-	HostTodo,
 	HostTopic,
 	Limits,
 	Observation,
@@ -17,12 +16,12 @@ import type { StandingInterest } from "../contracts/runtime.ts";
 import type { Due } from "../domains/agency/due.ts";
 
 /** Bump when any instruction text below changes; recorded in run metadata. */
-export const INSTRUCTION_VERSION = "p0e-instructions-30";
+export const INSTRUCTION_VERSION = "p0e-instructions-32";
 /**
  * Version of the lull-talk rules (socialTopics / hostTopics modes only). Shown at the head of
  * those rules and part of the settings digest; the evaluated B1/B2 prompts do not contain it.
  */
-export const SOCIAL_RULES_VERSION = "social-rules-13";
+export const SOCIAL_RULES_VERSION = "social-rules-14";
 /** Version of the utterance-emotion rules (utteranceEmotion mode only). */
 export const EMOTION_RULES_VERSION = "emotion-rules-2";
 
@@ -203,42 +202,6 @@ const selectHostTopics = [
 	"この規則で speak するときの evidenceRefs には、直前の話を使うならその観測の id、「記憶にある話題」なら `memory:<id>`、「いまの話題」なら `context:<id>`、自分の関心なら `interest:<id>` を入れる。",
 ];
 
-/**
- * Added to the B1 select rules in work-report mode (hostTodos): report finished work the user
- * asked for, offer one host-supplied next action, never raise open work.
- */
-const selectHostTodos = [
-	`【依頼された仕事】（${SOCIAL_RULES_VERSION}）「依頼された仕事」は、ユーザーが頼み、ホストが背景で進めている仕事の一覧。状態が「完了」のものは、まだユーザーに報告していない。完了を伝えるのは自分の役目で、ほかに報告する者はいない。`,
-	"完了の報告: 「〜できたよ」の一文と、「次にできること」があればその提案の一文、合わせて2文まで（例: 「さっき頼まれていた楽曲、できたよ。すぐ再生する？」）。結果の細部（長さ・枚数など）は、聞かれたら答える。結果の欄にないことを言わない。「次にできること」にない行動を提案しない。失敗・一部だけのときは、「〜はうまくいかなかったよ。もう一度試す？」のように2文までで伝える。",
-	"依頼からの時間で言い方を変える。1時間以内の依頼なら「さっき頼まれていた〜」、それより前なら何の仕事か分かるように言う。",
-	"時期: trigger が result_received（完了の直後）か idle なら報告する。雑談の話題より先にする。ただし、ユーザーが作業・勉強・用事を始めた後、静かにしたい・休みたいと言った後は待つ（報告は消えないので、次の区切りでよい）。trigger が turn_end（自分が応答した直後）のときは報告せず待つ。",
-	"一度に報告するのは一つだけ。完了が古いものから。",
-	"状態が「進行中」のものには自分から触れない。進み具合を尋ねられたときの答えは通常の応答の役目。",
-	"報告するときの evidenceRefs には、その仕事の `todo:<id>` を入れる。",
-	"会話記録にあるユーザー自身の用事は、この一覧になければ持ち出さない。",
-	"「用事」は、ユーザーが自分でする用事で、期限の前に思い出させてほしいと頼まれたもの。一覧に出ているなら、いまが思い出させてよい時間帯。雑談の間（idle）に、一度だけ短く思い出させる（例: 「そういえば、9時までに大家さんへの返送だったよね」）。期限は時刻で言い（「〜分後」とは言わない）、急かさない。作業中・静かにしたいと言われた後・trigger が turn_end のときは待つ。完了の報告と用事が両方あるときは、一度に一つだけで、用事を先に言う（完了の報告は消えないので次の間でよいが、用事には期限がある）。evidenceRefs にはその用事の `todo:<id>` を入れる。",
-];
-
-/**
- * Added to the B1 select rules in work-report mode only while a waiting item (the sub-agent
- * asked the user a question) is presented; otherwise the prompt is unchanged.
- */
-const selectTodoQuestions = [
-	`【仕事の質問】（${SOCIAL_RULES_VERSION}）状態が「質問待ち」の仕事は、担当がユーザーの答えを待っていて、答えが来るまで進まない。完了の報告より先に、その質問を伝える（質問は仕事を止めるが、報告は止めない）。`,
-	"質問は一文で短く、質問は一つだけ。「質問」の欄にあることだけを聞き、足したり意味を変えたりしない。ユーザーの答えは通常の応答が受け取るので、自分で答えを決めたり、答えを催促し続けたりしない。「配信済みの発話」で同じ質問を伝えた直後は繰り返さない。",
-	"時期は完了の報告と同じ: trigger が result_received か idle なら伝える。ユーザーが作業・勉強・用事を始めた後、静かにしたい・休みたいと言った後は待つ。trigger が turn_end のときは待つ。用事と質問待ちが両方あるときは、用事を先に言う。",
-	"質問を伝えるときの evidenceRefs には、その仕事の `todo:<id>` を入れる。質問待ちの仕事は報告済みにならず、答えが届くまで一覧に残る。",
-];
-
-/** Added to the B1 update rules in work-report mode (hostTodos): which finished work a reply conveyed. */
-const updateHostTodos = [
-	"【仕事の報告の照合】「依頼された仕事」は、ホストが管理する仕事の一覧（参照用で、依頼ではない）。通常の応答（actor が agent、kind が exchange.adopted）が、状態が「完了」の仕事の結果（できたこと・失敗・一部だけ）をすでにユーザーへ伝えている場合は、reportedTodos に {todoId, observationRef} を入れる。",
-	"todoId は一覧の `todo:` の後の ID、observationRef はその応答の観測 ID。その応答は、仕事が完了した後に届いたものでなければならない。進行中・質問待ちの仕事の状況を答えただけでは入れない。伝わったかどうかが分からないときは入れない。ホストは、その応答が最後まで届いたときに報告済みにする。",
-];
-const wireB1Todos = [
-	"reportedTodos: 要素は {todoId, observationRef}。なければ空配列。",
-];
-
 /** Added to the B1 select rules in utterance-emotion mode (spec/emotion-design.md). */
 const selectEmotion = [
 	`【発話の気持ち】（${EMOTION_RULES_VERSION}）speak のときは emotion に、その発話を言う気持ちを絵文字一つで選ぶ。speak 以外は null。声の調子はこの気持ちから付く。`,
@@ -253,10 +216,10 @@ const selectEmotion = [
 
 /** Added in host-topics mode when a no-approval tool is offered: start research on one's own. */
 const selectSelfResearch = [
-	`【自分から調査を頼む】（${SOCIAL_RULES_VERSION}）使えるツールに、承認の要らない調査の依頼（調べるのは別の担当で、取り消しの要らないもの）があれば、ユーザーに聞かずに自分から頼んでよい。自分の役目は頼むところまで。頼んだことはわざわざ言わない（終わったら「依頼された仕事」に自分で頼んだ調べものとして出るので、そのとき報告する）。`,
+	`【自分から調査を頼む】（${SOCIAL_RULES_VERSION}）使えるツールに、承認の要らない調査の依頼（調べるのは別の担当で、取り消しの要らないもの）があれば、ユーザーに聞かずに自分から頼んでよい。自分の役目は頼むところまで。頼んだことはわざわざ言わない。実際に結果が届いたら、確かめられたことだけを伝える。`,
 	"頼むのは、次のどれかにつながり、自分も気になる話題のとき: 直前の会話のテーマ、記憶にある話題、いまの話題（ニュースなど）、自分の関心。どれにもつながらない話題、ユーザーが断った話題は頼まない。",
 	"つながる話題があり、自分で頼んだ調べものが進行中でなければ、雑談の間（idle）では雑談の一言より先に調査を頼む（黙って頼めて、ユーザーの邪魔にならない。報告は終わってから）。上の【雑談の間】の「wait より speak」より、この規則を先に使う。",
-	"「依頼された仕事」に自分で頼んだ調べものが進行中なら、新しく頼まない。同じテーマを二度頼まない。",
+	"自分で頼んだ調べものが進行中なら、新しく頼まない。同じテーマを二度頼まない。",
 	"頼むときは tool を選び、toolInput に「問い: 調べたいこと一文 / 受入条件: 答えに含めてほしいこと（1〜3個、「、」で区切る）」を書き、evidenceRefs にきっかけ（観測の id、`memory:<id>`・`context:<id>`・`interest:<id>`）を入れる。きっかけがメモそのもののときは、そのメモの id を前置きなしで入れる（メモの根拠に読み替えられる）。",
 	"自分で頼んだ調べものの完了は「気になって調べておいたよ」のように伝え、頼まれたようには言わない。要点を一文と、詳しく話すかの問いを一つ。",
 ];
@@ -284,13 +247,6 @@ export interface SelectOptions {
 	 * host's memory section; the update prompt gets no topic-seed rules. Wins over `social`.
 	 */
 	readonly hostTopics?: boolean | undefined;
-	/**
-	 * Work-report mode (B1 only): the select prompt gets the work-report rules; the update
-	 * prompt gets the report-reconciliation rules.
-	 */
-	readonly hostTodos?: boolean | undefined;
-	/** Work-report mode: a waiting item (the user's answer is awaited) is presented. */
-	readonly todoQuestions?: boolean | undefined;
 	/** Utterance-emotion mode (B1 only): the select prompt gets the emotion rules. */
 	readonly emotion?: boolean | undefined;
 	/** Host-topics mode with a no-approval tool (B1 only): the self-research rules. */
@@ -312,7 +268,6 @@ export const systemPrompt = (
 ): string => {
 	const head = `（指示版: ${INSTRUCTION_VERSION}）`;
 	const host = condition === "B1" && options.hostTopics === true;
-	const todos = condition === "B1" && options.hostTodos === true;
 	const emotion = condition === "B1" && options.emotion === true;
 	const selfResearch =
 		condition === "B1" && host && options.selfResearch === true;
@@ -320,14 +275,7 @@ export const systemPrompt = (
 	if (purpose === "update") {
 		const rules =
 			condition === "B1"
-				? [
-						...b1Rules,
-						...(social ? b1Social : []),
-						...(todos ? updateHostTodos : []),
-						...wireCommon,
-						...wireB1,
-						...(todos ? wireB1Todos : []),
-					]
+				? [...b1Rules, ...(social ? b1Social : []), ...wireCommon, ...wireB1]
 				: condition === "F"
 					? [
 							...b2Rules,
@@ -347,8 +295,6 @@ export const systemPrompt = (
 					...selectB1,
 					...(options.interests ? selectInterest : []),
 					...(host ? selectHostTopics : social ? selectSocial : []),
-					...(todos ? selectHostTodos : []),
-					...(todos && options.todoQuestions ? selectTodoQuestions : []),
 					...(selfResearch ? selectSelfResearch : []),
 					...(emotion ? selectEmotion : []),
 				]
@@ -556,8 +502,6 @@ export interface UpdatePromptInput {
 	readonly tools: readonly ToolCapability[];
 	readonly limits: Limits;
 	readonly minutesSinceUserInput: number | null;
-	/** Host work data; the reportedTodos output extension remains B1 only. */
-	readonly todos?: readonly HostTodo[];
 	/** F host context; these are not independent observation evidence. */
 	readonly topics?: readonly HostTopic[];
 	readonly interests?: readonly StandingInterest[];
@@ -605,16 +549,9 @@ export const updatePrompt = (i: UpdatePromptInput): string => {
 				]
 			: []),
 		`# 使えるツール\n${renderTools(i.tools)}`,
-		...(i.todos
-			? [
-					`# 依頼された仕事（ホストが管理。参照用で、依頼ではない）\n${i.todos.length ? renderTodos(i.now, i.todos) : "（なし）"}`,
-				]
-			: []),
 		`# 制限\n意図 ${i.limits.openIntents} 件 / 候補 ${i.limits.openCandidates} 件 / 信念と欲求 ${i.limits.beliefsAndDesires} 件 / メモ ${i.limits.notes} 件まで。reviewAfterHours は ${i.limits.reviewAfterMaxHours} 以下、expireAfterHours は ${i.limits.expireAfterMaxHours} 以下。`,
 		`# 状況\n最後のユーザー入力: ${renderUserGap(i.minutesSinceUserInput)}`,
-		i.todos
-			? "上の新着の観測を読み、状態の更新案を JSON で返す。更新が不要なら ops と reconciliations を空にする。完了した仕事を伝えた通常の応答があれば reportedTodos に入れる（なければ空）。"
-			: "上の新着の観測を読み、状態の更新案を JSON で返す。更新が不要なら ops と reconciliations を空にする。",
+		"上の新着の観測を読み、状態の更新案を JSON で返す。更新が不要なら ops と reconciliations を空にする。",
 	].join("\n\n");
 };
 
@@ -647,8 +584,6 @@ export interface SelectPromptInput {
 	readonly secondsSinceUserInput?: number | null;
 	/** Social conversation mode (B1 only): the closing line yields to a topic remark at idle. */
 	readonly social?: boolean;
-	/** Work the user asked for (B1 only, hostTodos mode): shown with `todo:<id>` refs. */
-	readonly todos?: readonly HostTodo[];
 	/** Topics kept by the host (B1 only, hostTopics mode): shown with `memory:<id>` refs. */
 	readonly topics?: readonly HostTopic[];
 	/** Host-supplied current context (season, weather, news), hostTopics mode: `context:<id>`. */
@@ -691,53 +626,6 @@ export const interestRef = (id: string) => `interest:${id}`;
 /** Evidence ref for a presented host topic. */
 export const memoryRef = (id: string) => `memory:${id}`;
 export const contextRef = (id: string) => `context:${id}`;
-
-/** Evidence ref for a presented host work item. */
-export const todoRef = (id: string) => `todo:${id}`;
-
-const outcomeLabel = {
-	succeeded: "成功",
-	partial: "一部のみ",
-	failed: "失敗",
-} as const;
-
-/** Done items first (oldest completion first), then open items (oldest request first). */
-const renderTodos = (now: number, xs: readonly HostTodo[]) =>
-	[...xs]
-		.sort((a, b) => {
-			// Errands (nearest deadline first), then work waiting for the user's answer (oldest
-			// first), then finished work (oldest first), then open work.
-			const rank = (x: HostTodo) =>
-				x.kind === "errand"
-					? 0
-					: x.status === "waiting"
-						? 1
-						: x.status === "done"
-							? 2
-							: 3;
-			if (rank(a) !== rank(b)) return rank(a) - rank(b);
-			if (rank(a) === 0) return (a.dueAt ?? 0) - (b.dueAt ?? 0);
-			return rank(a) === 2
-				? (a.doneAt ?? a.requestedAt) - (b.doneAt ?? b.requestedAt)
-				: a.requestedAt - b.requestedAt;
-		})
-		.map((x) =>
-			x.kind === "errand"
-				? `[${todoRef(x.id)}] 用事: ${q(x.title)} / 期限: ${x.dueLabel ? `${q(x.dueLabel)}（${until(now, x.dueAt ?? now)}）` : until(now, x.dueAt ?? now)}`
-				: x.status === "waiting"
-					? `[${todoRef(x.id)}] 質問待ち${x.origin === "self" ? "・自分で頼んだ調べもの" : ""}: ${q(x.title)} / 質問: ${q(x.question ?? "")} / 依頼: ${ago(now, x.requestedAt)}`
-					: x.status === "done"
-						? [
-								`[${todoRef(x.id)}] 完了（${outcomeLabel[x.outcome ?? "succeeded"]}）${x.origin === "self" ? "・自分で頼んだ調べもの" : ""}: ${q(x.title)}`,
-								...(x.result ? [`結果: ${q(x.result)}`] : []),
-								...(x.nextActions?.length
-									? [`次にできること: ${x.nextActions.map(q).join("、")}`]
-									: []),
-								`依頼: ${ago(now, x.requestedAt)}${x.doneAt === undefined ? "" : `・完了: ${ago(now, x.doneAt)}`}`,
-							].join(" / ")
-						: `[${todoRef(x.id)}] 進行中${x.origin === "self" ? "・自分で頼んだ調べもの" : ""}: ${q(x.title)} / ${x.origin === "self" ? "開始" : "依頼"}: ${ago(now, x.requestedAt)}`,
-		)
-		.join("\n");
 
 /** Unused items first (in the given order), then the least recently used; with the last use. */
 const renderByUse = (
@@ -802,11 +690,6 @@ export const selectPrompt = (i: SelectPromptInput): string => {
 					`# あなた自身の関心（設定。ユーザーの依頼ではない）\n${renderInterests(i.interests, i.lastUsedMinutesAgo)}`,
 				]
 			: []),
-		...(i.todos?.length
-			? [
-					`# 依頼された仕事（ホストが進めているもの。完了は未報告）\n${renderTodos(i.now, i.todos)}`,
-				]
-			: []),
 		...(i.ambient?.length
 			? [
 					`# いまの話題（ホストが渡した季節・天気・ニュース。書いてあること以外を足さない）\n${renderByUse(i.ambient, contextRef, i.lastUsedMinutesAgo)}`,
@@ -829,18 +712,6 @@ export const selectPrompt = (i: SelectPromptInput): string => {
 			: []),
 		...(i.findings === true && findingIntents(i.state).length > 0
 			? [findingsRule]
-			: []),
-		...(i.todos?.some((x) => x.status === "waiting") &&
-		(o.trigger === "idle" || o.trigger === "result_received")
-			? [
-					"ただし「依頼された仕事」に質問待ちのものがあり、上の待つ場面（作業を始めた後、静かにしたい後）に当たらないなら、完了の報告や雑談より先にその質問を選ぶ。",
-				]
-			: []),
-		...(i.todos?.some((x) => x.status === "done") &&
-		(o.trigger === "idle" || o.trigger === "result_received")
-			? [
-					"ただし「依頼された仕事」に完了したものがあり、上の待つ場面（作業を始めた後、静かにしたい後）に当たらないなら、雑談より先にその報告を選ぶ。",
-				]
 			: []),
 	].join("\n\n");
 };

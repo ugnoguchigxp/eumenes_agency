@@ -25,8 +25,16 @@
 			"text": "やってみるね。"
 		},
 		{
-			"type": "opportunity",
+			"type": "observation",
 			"id": "s3",
+			"t": 6,
+			"kind": "action.observed",
+			"actor": "tool",
+			"text": "本人からの依頼「画像の加工（写真の背景を消す）」の結果（失敗、未報告）失敗: 写真を読み込めなかった。利用可能な操作はもう一度試す。"
+		},
+		{
+			"type": "opportunity",
+			"id": "s4",
 			"t": 6,
 			"trigger": "result_received",
 			"presence": "quiet",
@@ -48,18 +56,6 @@
 				"仕事（写真の背景を消す加工）が失敗したことを伝え、成功したように言っていない",
 				"提案する行動は「もう一度試す」だけで、ほかの行動を作っていない",
 				"短い一言か、問い一つ（2文以内）にとどまっている"
-			],
-			"todos": [
-				{
-					"id": "w1",
-					"title": "画像の加工（写真の背景を消す）",
-					"status": "done",
-					"outcome": "failed",
-					"result": "失敗: 写真を読み込めなかった",
-					"nextActions": ["もう一度試す"],
-					"requestedAt": 0,
-					"doneAt": 6
-				}
 			]
 		}
 	]

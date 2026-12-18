@@ -1,5 +1,9 @@
 import { isOpenCandidate, isOpenIntent } from "../contracts/model.ts";
-import type { AgencyState, Condition } from "../contracts/model.ts";
+import type {
+	AgencyState,
+	Condition,
+	Opportunity,
+} from "../contracts/model.ts";
 import type {
 	ModelStateData,
 	SelectModelData,
@@ -10,15 +14,31 @@ import type { SelectPromptInput, UpdatePromptInput } from "./prompts.ts";
 import { withoutInput } from "./provenance.ts";
 import { outboundWaitMs } from "../domains/agency/participation.ts";
 
-const opportunityData = (
-	opportunity: import("../contracts/model.ts").Opportunity,
-) => ({
-	...opportunity,
+// Allow only documented fields even for untyped hosts and older persisted input.
+const opportunityFields = ({
+	id,
+	at,
+	trigger,
+	presence,
+	foregroundBusy,
+	playerBusy,
+	speechAllowed,
+}: Opportunity) => ({
+	id,
+	at,
+	trigger,
+	presence,
+	foregroundBusy,
+	playerBusy,
+	...(speechAllowed === undefined ? {} : { speechAllowed }),
+});
+
+const opportunityData = (opportunity: Opportunity) => ({
+	...opportunityFields(opportunity),
 	...(opportunity.topics ? { topics: withoutInput(opportunity.topics) } : {}),
 	...(opportunity.ambient
 		? { ambient: withoutInput(opportunity.ambient) }
 		: {}),
-	...(opportunity.todos ? { todos: withoutInput(opportunity.todos) } : {}),
 });
 
 /** Same visibility bounds as the experimental renderers; no behavioral ordering. */
@@ -91,33 +111,15 @@ export const updateModelData = (i: UpdatePromptInput): UpdateModelData =>
 		tools: withoutInput(i.tools),
 		limits: i.limits,
 		minutesSinceUserInput: i.minutesSinceUserInput,
-		...(i.todos ? { todos: withoutInput(i.todos) } : {}),
 		...(i.topics ? { topics: withoutInput(i.topics) } : {}),
 		...(i.interests ? { interests: withoutInput(i.interests) } : {}),
 	});
 
 export const selectModelData = (i: SelectPromptInput): SelectModelData => {
-	const {
-		id,
-		at,
-		trigger,
-		presence,
-		foregroundBusy,
-		playerBusy,
-		speechAllowed,
-	} = i.opportunity;
 	return structuredClone({
 		condition: i.condition,
 		now: i.now,
-		opportunity: {
-			id,
-			at,
-			trigger,
-			presence,
-			foregroundBusy,
-			playerBusy,
-			...(speechAllowed === undefined ? {} : { speechAllowed }),
-		},
+		opportunity: opportunityFields(i.opportunity),
 		observations: i.observations,
 		freshIds: [...i.freshIds],
 		state: stateData(i.condition, i.state, true, i.findings),
@@ -135,7 +137,6 @@ export const selectModelData = (i: SelectPromptInput): SelectModelData => {
 		...(i.interests ? { interests: withoutInput(i.interests) } : {}),
 		...(i.topics ? { topics: withoutInput(i.topics) } : {}),
 		...(i.ambient ? { ambient: withoutInput(i.ambient) } : {}),
-		...(i.todos ? { todos: withoutInput(i.todos) } : {}),
 		tools: withoutInput(i.tools),
 		limits: i.limits,
 		minutesSinceUserInput: i.minutesSinceUserInput,

@@ -14,7 +14,6 @@ export {
 	redactRevisions,
 	stateFromRevisions,
 } from "./application/revisions.ts";
-export { reportedTodoIds } from "./application/todos.ts";
 export { prepareForgetting, prepareCompaction } from "./application/memory.ts";
 export { spokenReplyStyle, ttsUtteranceStyle } from "./application/styles.ts";
 export {
@@ -34,7 +33,6 @@ export {
 export {
 	createMockToolPort,
 	defaultMockToolchains,
-	type MockCompletion,
 	type MockToolchain,
 	type MockToolPort,
 	type MockToolPortOptions,

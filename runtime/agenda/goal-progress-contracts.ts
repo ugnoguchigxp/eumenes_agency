@@ -23,7 +23,20 @@ export interface GoalProgressKey {
 	readonly goalRevision: number;
 }
 
+export interface GoalDependency {
+	readonly criterionIds: readonly string[];
+	readonly reason: string;
+	readonly origin: "user" | "memory" | "world" | "experience";
+	/** Owner-issued handle. Opaque outside the authorized scope. */
+	readonly subjectRef?: string;
+	readonly itemId?: string;
+	readonly kind?: string;
+	readonly fromMs?: number | null;
+	readonly throughMs?: number | null;
+	readonly authorityRef?: string;
+}
 export interface GoalEvidence {
+	readonly dependency?: GoalDependency;
 	readonly ref: string;
 	readonly version: string;
 	readonly digest: string;
@@ -45,6 +58,10 @@ export interface GoalWatch {
 	readonly dueAtMs: number | null;
 	readonly producer?: string;
 	readonly subjectRef?: string;
+	readonly criterionIds?: readonly string[];
+	readonly allowedKinds?: readonly string[];
+	readonly fromMs?: number | null;
+	readonly throughMs?: number | null;
 }
 
 export interface GoalQuestion {
@@ -119,7 +136,11 @@ export interface GoalProgressState {
 	readonly version: 1;
 	readonly sourceRef: string | null;
 	readonly startedAt: number;
+	readonly deadlineMs?: number;
 	readonly criteria: readonly GoalCriterion[];
+	/** Retain the authorized subject even when every version is withdrawn. Never an evidence source itself. */
+	readonly memoryWatches?: readonly GoalDependency[];
+	readonly recheck?: readonly string[];
 	readonly evidence: readonly GoalEvidence[];
 	readonly design: GoalDesignRef | null;
 	readonly watch: GoalWatch | null;
@@ -244,6 +265,8 @@ export interface GoalReadPolicyGrant extends Omit<
 }
 
 export interface GoalAttempt extends GoalProgressKey {
+	/** Immutable receipt basis. Older physical work can still be reconciled without a new reservation. */
+	readonly actionBasis?: string;
 	readonly version: 1;
 	readonly id: string;
 	readonly dispatchId: string;
