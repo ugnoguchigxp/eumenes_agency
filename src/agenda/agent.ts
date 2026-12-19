@@ -269,8 +269,12 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 	const available = (refs: readonly string[]) =>
 		refs.every((ref) => !st.forgotten.has(ref));
 	const wakeAt = (now: number, host?: StepHost) => {
+		const periodic = host?.periodicPlanAt;
 		const idle =
-			Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) + IDLE_PLAN_MS;
+			periodic !== undefined && Number.isFinite(periodic)
+				? periodic
+				: Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) +
+					IDLE_PLAN_MS;
 		const at = host?.reviewAt;
 		if (
 			at === undefined ||
@@ -789,7 +793,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				st.researching = null;
 				if (t.kind === "research") researchFailed(t, now);
 			}
-			// With nothing new for an hour, the time of day itself is the news.
+			// The clock requests a plan, without inventing new information for a dig.
 			if (!st.planDue && wakeAt(now, host()) <= now) wantPlan(st);
 			const assigned = issueAssignments(now);
 			if (paused(st, now)) {
@@ -1295,6 +1299,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				return { ...st.quiet };
 			}
 			const until = r.at + minutes * 60_000;
+			dropReady();
 			if (r.scope === "all") st.quiet.allUntil = until;
 			else st.quiet.speechUntil = until;
 			return { ...st.quiet };

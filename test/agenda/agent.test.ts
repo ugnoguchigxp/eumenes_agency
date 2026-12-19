@@ -126,6 +126,33 @@ const make = (deps: Partial<AgendaDeps> & Pick<AgendaDeps, "llm">) =>
 	createAgendaAgent({ startedAt: 0, ...deps });
 
 describe("agenda agent", () => {
+	test("periodic planning is independent of a speech quiet and of one-off reviews", async () => {
+		const m = scripted({ plan: () => plan() });
+		const agent = make({ llm: m.llm });
+		await agent.step(0, idle, sig());
+		await agent.step(1, idle, sig());
+		const tick = () => ({
+			busy: false,
+			periodicPlanAt: 300100,
+			reviewAt: 250000,
+		});
+		expect(agent.nextAt(2, tick())).toBe(250000);
+		expect(agent.nextPlanAt(2, { ...tick(), speechStopped: true })).toBe(
+			300100,
+		);
+		expect(agent.nextPlanAt(2, { ...tick(), promisedOnly: true })).toBeNull();
+		agent.setQuiet({ scope: "speech", at: 2, minutes: 20 });
+		expect(agent.nextAt(3, tick())).toBe(300100);
+		expect((await agent.step(300099, tick, sig())).plan).toBeNull();
+		expect((await agent.step(300100, tick, sig())).plan?.trigger).toBe(
+			"scheduled",
+		);
+		agent.setQuiet({ scope: "all", at: 300101, minutes: null });
+		expect(agent.nextPlanAt(300102, tick())).toBeNull();
+		expect((await agent.step(600100, tick, sig())).plan).toBeNull();
+		expect(m.count("plan")).toBe(3);
+	});
+
 	test("a host review advances only the idle plan, with no new dig or persisted alarm", async () => {
 		const m = scripted({ plan: () => plan() });
 		const agent = make({ llm: m.llm });
