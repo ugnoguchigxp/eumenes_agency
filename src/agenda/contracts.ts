@@ -383,6 +383,8 @@ export type AgendaTicket =
 	  };
 
 export interface StepHost {
+	/** One earlier review requested by the host. Consumed by the host, not persisted or treated as new input. */
+	readonly reviewAt?: number;
 	/** Typing, a reply being made or speech being read out: nothing is planned or said. */
 	readonly busy: boolean;
 	/**

@@ -268,15 +268,28 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 	let forgetGeneration = 0;
 	const available = (refs: readonly string[]) =>
 		refs.every((ref) => !st.forgotten.has(ref));
+	const wakeAt = (now: number, host?: StepHost) => {
+		const idle =
+			Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) + IDLE_PLAN_MS;
+		const at = host?.reviewAt;
+		if (
+			at === undefined ||
+			!Number.isFinite(at) ||
+			host?.speechStopped ||
+			host?.busy ||
+			host?.promisedOnly ||
+			paused(st, now) ||
+			speechQuiet(st, now)
+		)
+			return idle;
+		return Math.min(at, idle);
+	};
 	const nextPlanAt = (now: number, host?: StepHost) => {
 		if (st.stopped || paused(st, now) || host?.busy || host?.promisedOnly)
 			return null;
 		if (st.planDue) return Math.max(now, st.planRetryAt ?? now);
 		if (canDig(st, now)) return now;
-		return Math.max(
-			now,
-			Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) + IDLE_PLAN_MS,
-		);
+		return Math.max(now, wakeAt(now, host));
 	};
 	const infoChanged = (at: number) => {
 		clearDig(st);
@@ -777,13 +790,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				if (t.kind === "research") researchFailed(t, now);
 			}
 			// With nothing new for an hour, the time of day itself is the news.
-			if (
-				!st.planDue &&
-				Math.max(st.lastPlanAt ?? deps.startedAt, st.lastInfoAt) +
-					IDLE_PLAN_MS <=
-					now
-			)
-				wantPlan(st);
+			if (!st.planDue && wakeAt(now, host()) <= now) wantPlan(st);
 			const assigned = issueAssignments(now);
 			if (paused(st, now)) {
 				dropReady();

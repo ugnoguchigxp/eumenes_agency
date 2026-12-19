@@ -126,6 +126,31 @@ const make = (deps: Partial<AgendaDeps> & Pick<AgendaDeps, "llm">) =>
 	createAgendaAgent({ startedAt: 0, ...deps });
 
 describe("agenda agent", () => {
+	test("a host review advances only the idle plan, with no new dig or persisted alarm", async () => {
+		const m = scripted({ plan: () => plan() });
+		const agent = make({ llm: m.llm });
+		await agent.step(0, idle, sig());
+		await agent.step(1, idle, sig());
+		const review = () => ({ busy: false, reviewAt: 300001 });
+		expect(agent.nextPlanAt(2)).toBe(3600001);
+		expect(agent.nextPlanAt(2, review())).toBe(300001);
+		expect(agent.nextAt(2, review())).toBe(300001);
+		expect(agent.nextAt(2, { busy: false, reviewAt: 4000000 })).toBe(3600001);
+		expect(agent.nextAt(2, { busy: false, reviewAt: NaN })).toBe(3600001);
+		expect((await agent.step(300000, review, sig())).plan).toBeNull();
+		for (const flag of ["busy", "promisedOnly", "speechStopped"]) {
+			const host = () => ({ ...review(), [flag]: true });
+			expect(agent.nextPlanAt(300001, host())).not.toBe(300001);
+			expect((await agent.step(300001, host, sig())).plan).toBeNull();
+		}
+		expect((await agent.step(300001, review, sig())).plan?.trigger).toBe(
+			"scheduled",
+		);
+		expect((await agent.step(300002, idle, sig())).plan).toBeNull();
+		expect(agent.nextAt(300002)).toBe(3900001);
+		expect(m.count("plan")).toBe(3);
+	});
+
 	test("cold start: plans at once and asks; with nothing left to say it digs once, then idles", async () => {
 		const m = scripted({
 			plan: (_d, n) =>
@@ -2478,4 +2503,153 @@ describe("agenda agent", () => {
 			}),
 		).toThrow();
 	});
+});
+
+describe("initiative from the material already available", () => {
+	test.each([
+		"empty",
+		"note",
+		"memoryOnly",
+		"fromUser",
+		"fromMemory",
+		"useResult",
+		"waiting",
+		"busy",
+	] as const)(
+		"first usable speech and planning boundary (%s)",
+		async (mode) => {
+			const notes: NoteRef[] =
+				mode === "note"
+					? [
+							{
+								id: "n",
+								at: 100,
+								title: "道",
+								summary: "朝は混む",
+								refs: ["u"],
+							},
+						]
+					: [];
+			const m = scripted({
+				plan: (data, n) => {
+					if (mode === "useResult" && n === 2) {
+						expect(data.notes).toMatchObject([
+							{ id: "note:n", talkedAbout: false },
+						]);
+						return plan(add("talk", "昼に歩く案", ["note:n", "u"], 4));
+					}
+					if (n !== 1 || mode === "empty") return plan();
+					const research =
+						mode === "fromUser" ||
+						mode === "fromMemory" ||
+						mode === "useResult";
+					const ref =
+						mode === "note"
+							? "note:n"
+							: mode === "fromMemory" ||
+								  mode === "useResult" ||
+								  mode === "memoryOnly"
+								? "memory:m"
+								: "u";
+					return {
+						...plan({
+							...add(research ? "research" : "talk", "歩道の混雑", [ref], 4),
+							topic: "散歩",
+						}),
+						focus: "散歩",
+					};
+				},
+				compose: (data) => {
+					if (mode === "note" || mode === "fromUser" || mode === "useResult")
+						expect(data.note).toMatchObject({ summary: "朝は混む" });
+					return {
+						utterance: "昼に歩くと混雑を避けやすそうです。",
+						questions: 0,
+						decline: null,
+						reportRefs: [],
+					};
+				},
+			});
+			const agent = make({
+				llm: m.llm,
+				notes: () => notes,
+				known: () => [{ id: "m", text: "散歩" }],
+			});
+			agent.observe({
+				id: "u",
+				at: 10,
+				who: "user",
+				text: "散歩の時間を決めたい。",
+			});
+			agent.observe({
+				id: "r",
+				at: 100,
+				who: "reply",
+				text: mode === "waiting" ? "何時にしますか？" : "これからですね。",
+			});
+			const host = () => ({ busy: mode === "busy" });
+			const speech: number[] = [],
+				researches: number[] = [],
+				rejected: string[] = [],
+				triggers: string[] = [];
+			for (const at of [20_000, 20_001, 25_000, 65_000, 325_000]) {
+				const step = await agent.step(at, host, sig());
+				if (step.plan) {
+					rejected.push(...step.plan.rejected);
+					triggers.push(step.plan.trigger);
+				}
+				for (const ticket of step.tickets) {
+					if (ticket.kind === "research") {
+						researches.push(at);
+						agent.researchStarted(ticket.id, true, at);
+						const note = {
+							id: "n",
+							at: at + 1,
+							title: "道",
+							summary: "朝は混む",
+							refs: ticket.refs,
+						};
+						notes.push(note);
+						agent.researchReturned({
+							ticketId: ticket.id,
+							at: at + 1,
+							status: "succeeded",
+							note,
+						});
+					} else {
+						expect(ticket.utterance).toBe("昼に歩くと混雑を避けやすそうです。");
+						speech.push(at);
+						agent.recordDelivery({
+							ticketId: ticket.id,
+							status: "succeeded",
+							at,
+						});
+					}
+				}
+			}
+			expect(rejected).toEqual(
+				mode === "memoryOnly" ? ["talk:needs_one_note"] : [],
+			);
+			expect(researches).toEqual(
+				["fromUser", "fromMemory", "useResult"].includes(mode) ? [20_000] : [],
+			);
+			expect(speech).toEqual(
+				mode === "note"
+					? [20_000]
+					: mode === "fromUser" || mode === "useResult"
+						? [20_001]
+						: mode === "waiting"
+							? [65_000]
+							: [],
+			);
+			expect(m.count("compose")).toBe(speech.length);
+			expect(agent.view().awaitingUserAnswer).toBe(mode === "waiting");
+			if (mode === "busy" || mode === "empty") {
+				expect(triggers).toEqual(mode === "busy" ? [] : ["scheduled", "dig"]);
+				expect(agent.nextPlanAt(325_000, host())).toBe(
+					mode === "busy" ? null : 3_620_001,
+				);
+			}
+		},
+	);
 });
