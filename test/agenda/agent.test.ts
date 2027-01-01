@@ -126,6 +126,35 @@ const make = (deps: Partial<AgendaDeps> & Pick<AgendaDeps, "llm">) =>
 	createAgendaAgent({ startedAt: 0, ...deps });
 
 describe("agenda agent", () => {
+	test("the host permits one eligible dig after adoption, without queuing a speculative one", async () => {
+		const m = scripted({});
+		const agent = make({ llm: m.llm });
+		const wait = () => ({
+			busy: false,
+			allowDig: false,
+			periodicPlanAt: 300000,
+		});
+		const go = () => ({ ...wait(), allowDig: true, periodicPlanAt: 1 });
+		expect((await agent.step(0, wait, sig())).plan?.trigger).toBe("scheduled");
+		expect(agent.view().planDue).toBe(false);
+		expect(agent.nextAt(1, wait())).toBe(300000);
+		expect(agent.nextPlanAt(1, wait())).toBe(300000);
+		expect((await agent.step(1, wait, sig())).plan).toBeNull();
+		expect(agent.nextAt(1, go())).toBe(1);
+		expect((await agent.step(1, go, sig())).plan?.trigger).toBe("dig");
+		expect(agent.view().planDue).toBe(false);
+		expect((await agent.step(2, go, sig())).plan?.trigger).toBe("scheduled");
+		expect((await agent.step(3, wait, sig())).plan).toBeNull();
+		expect((await agent.step(300000, wait, sig())).plan?.trigger).toBe(
+			"scheduled",
+		);
+		agent.infoChanged(300001);
+		expect((await agent.step(300001, wait, sig())).plan?.trigger).toBe(
+			"scheduled",
+		);
+		expect(m.count("plan")).toBe(5);
+	});
+
 	test("periodic planning is independent of a speech quiet and of one-off reviews", async () => {
 		const m = scripted({ plan: () => plan() });
 		const agent = make({ llm: m.llm });
@@ -1255,7 +1284,15 @@ describe("agenda agent", () => {
 		};
 		const m = scripted({
 			plan: (_d, n) =>
-				n === 1 ? plan(add("talk", "話題", ["note:n1"])) : plan(),
+				n === 1
+					? {
+							...plan({
+								...add("talk", "話題", ["u2", "note:n1"]),
+								topic: "動画生成AI",
+							}),
+							focus: "動画生成AI",
+						}
+					: plan(),
 			compose: () => ({
 				utterance:
 					"ご存じでしたか？ メモがあります。動画生成AIは使ってみたことはありますか？",
@@ -2059,18 +2096,20 @@ describe("agenda agent", () => {
 
 	test("a reply that leaves the offered question out: it stays open", async () => {
 		const m = scripted({
-			plan: (d) =>
-				plan(
-					add("ask", "用途", [
-						(d["conversation"] as { id: string }[]).at(-1)!.id,
-					]),
+			plan: (_d, n) => ({
+				...plan(
+					...(n === 1 ? [{ ...add("ask", "用途", ["u1"]), topic: "PC" }] : []),
 				),
+				focus: "PC",
+			}),
 		});
 		const agent = make({ llm: m.llm });
 		agent.observe({ id: "u1", who: "user", text: "PCを買った", at: 0 });
 		agent.observe({ id: "r1", who: "reply", text: "いいですね。", at: 0 });
 		await agent.step(0, idle, sig());
 		agent.observe({ id: "u2", who: "user", text: "速い", at: 5_000 });
+		agent.infoChanged(5_000);
+		await agent.step(5_000, idle, sig());
 		expect(agent.askForReply(5_000)?.text).toBe("用途");
 		agent.observe({
 			id: "r2",
@@ -2202,7 +2241,101 @@ describe("agenda agent", () => {
 		agent.infoChanged(10_000);
 		await agent.step(10_000, idle, sig());
 		agent.observe({ id: "u3", who: "user", text: "うん", at: 20_000 });
+		agent.infoChanged(20_000);
+		await agent.step(20_000, idle, sig());
 		expect(agent.askForReply(20_000)?.text).toBe("道具");
+	});
+
+	test("the latest topic takes speech priority and registered goals guide the next idle plan", async () => {
+		const goal = { ref: "g1", text: "学習支援を改善する", state: "waiting" };
+		const m = scripted({
+			plan: (_d, n) => {
+				if (n === 1)
+					return {
+						...plan(
+							{
+								...add("talk", "つまずきを伝える方法", ["u1"], 5),
+								topic: "学習支援",
+							},
+							{ ...add("ask", "先生への伝え方", ["u1"], 5), topic: "学習支援" },
+						),
+						focus: "学習支援",
+					};
+				if (n === 2)
+					return {
+						...plan({
+							...add("talk", "振り向く動きが場面を切り替える", ["u2"]),
+							topic: "石畳",
+						}),
+						focus: "石畳",
+					};
+				return plan();
+			},
+			compose: (d) => ({
+				utterance: (d["item"] as { text: string }).text,
+				decline: null,
+			}),
+		});
+		const agent = make({
+			llm: m.llm,
+			records: () => ({
+				plans: [],
+				goals: [goal],
+				conflicts: [],
+				questions: [],
+			}),
+		});
+		agent.observe({
+			id: "u1",
+			who: "user",
+			text: "学習のどこで止まったかが先生に伝わるのが印象的でした。",
+			at: 0,
+		});
+		await agent.step(1, () => ({ busy: false, speechStopped: true }), sig());
+		expect(
+			agent.view().items.filter((item) => item.status === "open"),
+		).toHaveLength(2);
+		agent.observe({
+			id: "u2",
+			who: "user",
+			text: "雨の石畳が歩く向きによって青にも黒にも見える短編がありました。",
+			at: 5_000,
+		});
+		expect(agent.askForReply(5_000)).toBeNull();
+		agent.observe({
+			id: "r2",
+			who: "reply",
+			text: "鮮やかな描写ですね。",
+			at: 5_000,
+		});
+		agent.infoChanged(5_000);
+		const out = await agent.step(35_000, idle, sig());
+		expect(out.tickets).toMatchObject([
+			{ kind: "speak", utterance: "振り向く動きが場面を切り替える" },
+		]);
+		expect(
+			m.calls
+				.filter((call) => call.kind === "compose")
+				.map((call) => call.data["item"]),
+		).toMatchObject([{ topic: "石畳" }]);
+		for (const call of m.calls.filter((call) => call.kind === "plan")) {
+			expect(call.data["inConversation"]).toBe(true);
+			expect(call.data["user"]).not.toHaveProperty("goals");
+		}
+		const idleAt = agent.conversationUntil()!;
+		agent.infoChanged(idleAt);
+		await agent.step(
+			idleAt,
+			() => ({ busy: false, speechStopped: true }),
+			sig(),
+		);
+		const idlePlan = m.calls
+			.filter((call) => call.kind === "plan")
+			.at(-1)!.data;
+		expect(idlePlan).not.toHaveProperty("inConversation");
+		expect(idlePlan["user"]).toMatchObject({
+			goals: [{ id: "goal:g1", text: goal.text, state: "waiting" }],
+		});
 	});
 
 	test("in a talk, what is said is on the topic of the user's latest words (review 2026-11-10 evening 3.5)", async () => {

@@ -1,0 +1,33 @@
+[install]
+peer = false
+minimumReleaseAge = 604800
+
+[lint]
+config = "./lint.jsonc"
+maxWarnings = 0
+
+[fmt]
+useTabs = true
+tabWidth = 2
+printWidth = 80
+singleQuote = false
+jsxSingleQuote = false
+quoteProps = "as-needed"
+trailingComma = "all"
+semi = true
+arrowParens = "always"
+bracketSameLine = false
+bracketSpacing = true
+sortPackageJson = false
+ignorePatterns = [
+	"**/*.md",
+	"node_modules/**",
+	"dist/**",
+	"coverage/**",
+	"artifacts/**",
+	".serena/**",
+	".claude/**",
+	"eval/results/**",
+	"data/**",
+	"spec/**",
+]

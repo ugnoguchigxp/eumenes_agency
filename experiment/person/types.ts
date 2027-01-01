@@ -1,0 +1,558 @@
+import { z } from "zod";
+import type { ReasoningEffort } from "openai/resources/shared";
+
+export const origins = [
+	"user",
+	"web",
+	"feed",
+	"sandbox",
+	"hypothesis",
+	"self_thought",
+	"verified",
+] as const;
+export type Origin = (typeof origins)[number];
+
+export const memorySubjects = ["user", "self"] as const;
+export type MemorySubject = (typeof memorySubjects)[number];
+
+export const interestAxes = ["user", "self", "bridge"] as const;
+export type InterestAxis = (typeof interestAxes)[number];
+
+export const interestStatuses = [
+	"seed",
+	"active",
+	"saturated",
+	"dormant",
+] as const;
+export type InterestStatus = (typeof interestStatuses)[number];
+
+export const driveStages = [
+	"memory",
+	"think",
+	"curiosity",
+	"knowledge",
+	"ask",
+	"dev",
+] as const;
+export type DriveStage = (typeof driveStages)[number];
+
+export const askDraftKinds = ["question", "proposal", "share"] as const;
+export type AskDraftKind = (typeof askDraftKinds)[number];
+
+export interface MemoryEntry {
+	readonly id: string;
+	readonly at: number;
+	readonly subject: MemorySubject;
+	readonly origin: Origin;
+	readonly text: string;
+	readonly key?: string;
+	readonly supersededBy?: string;
+	readonly tags: readonly string[];
+	readonly refs: readonly string[];
+	readonly forgotten?: boolean;
+}
+
+export interface UserUnknown {
+	readonly id: string;
+	readonly topic: string;
+	readonly question: string;
+	readonly why: string;
+	readonly status: "open" | "answered" | "dismissed";
+	readonly createdAt: number;
+	readonly updatedAt: number;
+}
+
+export const knowledgeUnknownStatuses = [
+	"open",
+	"pursue",
+	"resolved",
+	"dismissed",
+] as const;
+export type KnowledgeUnknownStatus = (typeof knowledgeUnknownStatuses)[number];
+
+export interface KnowledgeUnknown {
+	readonly id: string;
+	readonly topic: string;
+	readonly question: string;
+	readonly why: string;
+	readonly sourceWikiId: string | null;
+	readonly sourceRef: string | null;
+	readonly interestId: string | null;
+	readonly status: KnowledgeUnknownStatus;
+	readonly verdictReason?: string;
+	readonly resolvedByWikiId?: string;
+	readonly createdAt: number;
+	readonly updatedAt: number;
+}
+
+export interface InterestNode {
+	readonly id: string;
+	readonly topic: string;
+	readonly why: string;
+	readonly axis: InterestAxis;
+	readonly status: InterestStatus;
+	readonly origin: Origin;
+	readonly derivedFrom: string | null;
+	readonly steps: number;
+	readonly staleSteps: number;
+	readonly createdAt: number;
+	readonly updatedAt: number;
+	readonly notes: readonly string[];
+}
+
+export interface WikiMeta {
+	readonly id: string;
+	readonly title: string;
+	readonly tags: readonly string[];
+	readonly origins: readonly Origin[];
+	readonly refs: readonly string[];
+	readonly openQuestions: readonly string[];
+	readonly summary: string;
+	readonly updatedAt: number;
+}
+
+export interface WikiNote extends WikiMeta {
+	readonly body: string;
+}
+
+export interface FeedSource {
+	readonly id: string;
+	readonly name: string;
+	readonly url: string;
+	readonly enabled: boolean;
+	readonly lastCheckedAt: number | null;
+	readonly lastError: string | null;
+}
+
+export interface FeedItem {
+	readonly id: string;
+	readonly feedId: string;
+	readonly feedName: string;
+	readonly title: string;
+	readonly url: string;
+	readonly summary: string;
+	readonly publishedAt: number | null;
+	readonly fetchedAt: number;
+	readonly read: boolean;
+}
+
+export const devProposalStatuses = [
+	"pending",
+	"approved",
+	"rejected",
+	"completed",
+] as const;
+export type DevProposalStatus = (typeof devProposalStatuses)[number];
+
+export interface DevProposal {
+	readonly id: string;
+	readonly title: string;
+	readonly goal: string;
+	readonly plan: string;
+	readonly interestId: string | null;
+	readonly status: DevProposalStatus;
+	readonly createdAt: number;
+	readonly updatedAt: number;
+	readonly decisionReason?: string;
+	readonly resultSummary?: string;
+	readonly files?: readonly string[];
+}
+
+export interface AskDraft {
+	readonly id: string;
+	readonly createdAt: number;
+	readonly updatedAt: number;
+	readonly kind: AskDraftKind;
+	readonly topic: string;
+	readonly text: string;
+	readonly whyForUser: string;
+	readonly origin: Origin;
+	readonly refs: readonly string[];
+	readonly interestId: string | null;
+	readonly proposalId?: string;
+	readonly status: "draft" | "spoken" | "dropped";
+	readonly holds?: number;
+	readonly decisionReason?: string;
+}
+
+export interface ChatTurn {
+	readonly id: string;
+	readonly role: "user" | "assistant" | "proactive";
+	readonly text: string;
+	readonly at: number;
+	readonly refs: readonly string[];
+}
+
+export type UsageLayer = DriveStage | "executive" | "search" | "gate";
+
+export interface UsageRow {
+	readonly at: number;
+	readonly layer: UsageLayer;
+	readonly model: string;
+	readonly inputTokens: number;
+	readonly outputTokens: number;
+	readonly cacheReadTokens: number;
+	readonly cacheWriteTokens: number;
+	readonly reasoningTokens: number | null;
+	readonly usd: number;
+	readonly requestId: string;
+}
+
+export interface PersonConfig {
+	readonly dataDir: string;
+	readonly model: string;
+	readonly driveEffort: ReasoningEffort;
+	readonly executiveEffort: ReasoningEffort;
+	readonly maxUsd: number;
+	readonly speakIntervalSec: number;
+	readonly maxUnanswered: number;
+	readonly stepDelayMs: number;
+	readonly feedIntervalMs: number;
+	readonly quietDrive: boolean;
+	readonly maxDriveToolRounds: number;
+}
+
+export const defaultPersonConfig = (dataDir: string): PersonConfig => ({
+	dataDir,
+	model: "gpt-6-luna",
+	driveEffort: "low",
+	executiveEffort: "medium",
+	maxUsd: 100,
+	speakIntervalSec: 25,
+	maxUnanswered: 2,
+	stepDelayMs: 8_000,
+	feedIntervalMs: 10 * 60_000,
+	quietDrive: false,
+	maxDriveToolRounds: 4,
+});
+
+export type DriveEvent =
+	| {
+			readonly type: "drive_start";
+			readonly at: number;
+			readonly interestId: string | null;
+			readonly topic: string | null;
+	  }
+	| {
+			readonly type: "drive_stage";
+			readonly at: number;
+			readonly stage: DriveStage;
+			readonly summary: string;
+	  }
+	| {
+			readonly type: "drive_tool";
+			readonly at: number;
+			readonly stage: DriveStage;
+			readonly name: string;
+			readonly summary: string;
+			readonly blocked?: boolean;
+	  }
+	| {
+			readonly type: "drive_thought";
+			readonly at: number;
+			readonly stage: DriveStage;
+			readonly text: string;
+			readonly userFocus?: string;
+	  }
+	| {
+			readonly type: "drive_done";
+			readonly at: number;
+			readonly rested: boolean;
+			readonly aborted: boolean;
+			readonly rounds: number;
+	  }
+	| {
+			readonly type: "drive_error";
+			readonly at: number;
+			readonly message: string;
+			readonly backoffMs: number;
+	  }
+	| {
+			readonly type: "feed_update";
+			readonly at: number;
+			readonly feedCount: number;
+			readonly newItems: number;
+			readonly errors: readonly string[];
+	  }
+	| {
+			readonly type: "dev_proposed";
+			readonly at: number;
+			readonly id: string;
+			readonly title: string;
+			readonly goal: string;
+	  }
+	| {
+			readonly type: "dev_approved";
+			readonly at: number;
+			readonly id: string;
+			readonly title: string;
+	  }
+	| {
+			readonly type: "dev_rejected";
+			readonly at: number;
+			readonly id: string;
+			readonly title: string;
+			readonly reason: string;
+	  }
+	| {
+			readonly type: "dev_completed";
+			readonly at: number;
+			readonly id: string;
+			readonly title: string;
+			readonly summary: string;
+	  }
+	| {
+			readonly type: "ask_created";
+			readonly at: number;
+			readonly id: string;
+			readonly kind: AskDraftKind;
+			readonly topic: string;
+			readonly text: string;
+	  }
+	| {
+			readonly type: "ask_spoken";
+			readonly at: number;
+			readonly id: string;
+			readonly kind: AskDraftKind;
+			readonly utterance: string;
+			readonly reason: string;
+	  }
+	| {
+			readonly type: "ask_dropped";
+			readonly at: number;
+			readonly id: string;
+			readonly reason: string;
+	  }
+	| {
+			readonly type: "ask_held";
+			readonly at: number;
+			readonly id: string;
+			readonly reason: string;
+	  }
+	| {
+			readonly type: "knowledge_unknown_added";
+			readonly at: number;
+			readonly id: string;
+			readonly topic: string;
+			readonly question: string;
+			readonly sourceRef: string | null;
+	  }
+	| {
+			readonly type: "knowledge_unknown_triaged";
+			readonly at: number;
+			readonly id: string;
+			readonly topic: string;
+			readonly status: KnowledgeUnknownStatus;
+			readonly reason: string;
+	  }
+	| {
+			readonly type: "user_turn_start";
+			readonly at: number;
+			readonly text: string;
+	  }
+	| {
+			readonly type: "executive_tool";
+			readonly at: number;
+			readonly name: string;
+			readonly summary: string;
+	  }
+	| {
+			readonly type: "user_turn_end";
+			readonly at: number;
+			readonly reply: string;
+	  }
+	| {
+			readonly type: "quiet_changed";
+			readonly at: number;
+			readonly until: number | null;
+	  }
+	| {
+			readonly type: "paused_changed";
+			readonly at: number;
+			readonly paused: boolean;
+	  }
+	| {
+			readonly type: "budget_stop";
+			readonly at: number;
+			readonly spentUsd: number;
+			readonly limitUsd: number;
+	  };
+
+// ---- Structured Output Schemas (OpenAI strict mode: use .nullable(), not .optional()) ----
+
+export const memoryConsolidationSchema = z.strictObject({
+	summary: z.string(),
+	upserts: z
+		.array(
+			z.strictObject({
+				subject: z.enum(memorySubjects),
+				origin: z.enum(origins),
+				text: z.string().min(1).max(300),
+				replaceId: z.string().nullable(),
+				tags: z.array(z.string().min(1).max(40)).max(5),
+				refs: z.array(z.string().min(1).max(160)).max(5),
+			}),
+		)
+		.max(6),
+	newUnknowns: z
+		.array(
+			z.strictObject({
+				topic: z.string().min(1).max(80),
+				question: z.string().min(1).max(200),
+				why: z.string().min(1).max(200),
+			}),
+		)
+		.max(3),
+	resolvedUnknownIds: z.array(z.string().min(1)).max(5),
+});
+export type MemoryConsolidationOutput = z.infer<
+	typeof memoryConsolidationSchema
+>;
+
+export const thinkDecisionSchema = z.strictObject({
+	thought: z.string().min(1).max(500),
+	userFocus: z.string().max(300),
+	nextAction: z.enum(["curiosity", "knowledge", "ask", "dev", "rest"]),
+	targetInterestId: z.string().nullable(),
+	targetKnowledgeUnknownId: z.string().nullable(),
+	goal: z.string().max(300),
+});
+export type ThinkDecisionOutput = z.infer<typeof thinkDecisionSchema>;
+
+export const curiosityOutputSchema = z.strictObject({
+	interpretation: z.string().min(1).max(500),
+	spawns: z
+		.array(
+			z.strictObject({
+				topic: z.string().min(1).max(120),
+				why: z.string().min(1).max(300),
+				axis: z.enum(interestAxes),
+				derivedFrom: z.string().nullable(),
+				origin: z.enum([
+					"user",
+					"web",
+					"feed",
+					"sandbox",
+					"self_thought",
+					"hypothesis",
+				]),
+			}),
+		)
+		.max(4),
+	updates: z
+		.array(
+			z.strictObject({
+				id: z.string().min(1),
+				status: z.enum(interestStatuses).nullable(),
+				why: z.string().nullable(),
+				note: z.string().nullable(),
+			}),
+		)
+		.max(4),
+	knowledgeUnknownTriages: z
+		.array(
+			z.strictObject({
+				id: z.string().min(1),
+				decision: z.enum(["pursue", "dismiss"]),
+				reason: z.string().min(1).max(200),
+			}),
+		)
+		.max(6),
+});
+export type CuriosityOutput = z.infer<typeof curiosityOutputSchema>;
+
+export const askDraftOutputSchema = z.strictObject({
+	reason: z.string().max(300),
+	drafts: z
+		.array(
+			z.strictObject({
+				kind: z.enum(askDraftKinds),
+				topic: z.string().min(1).max(100),
+				text: z.string().min(1).max(400),
+				whyForUser: z.string().min(1).max(240),
+				origin: z.enum(origins),
+				refs: z.array(z.string().min(1).max(160)).max(6),
+			}),
+		)
+		.max(3),
+	devProposal: z
+		.strictObject({
+			title: z.string().min(1).max(120),
+			goal: z.string().min(1).max(300),
+			plan: z.string().min(1).max(600),
+		})
+		.nullable(),
+});
+export type AskDraftOutput = z.infer<typeof askDraftOutputSchema>;
+
+export const askGateSchema = z.strictObject({
+	decision: z.enum(["speak", "hold", "drop"]),
+	selectedId: z.string().nullable(),
+	utterance: z.string().nullable(),
+	dropIds: z.array(z.string().min(1)).max(6),
+	reason: z.string(),
+});
+export type AskGateOutput = z.infer<typeof askGateSchema>;
+
+export const shareGateSchema = z.strictObject({
+	decision: z.enum(["speak", "hold", "drop"]),
+	utterance: z.string().nullable(),
+	reason: z.string(),
+});
+export type ShareGateOutput = z.infer<typeof shareGateSchema>;
+
+export const userMemoryExtractSchema = z.strictObject({
+	items: z
+		.array(
+			z.strictObject({
+				text: z.string().min(1).max(300),
+				replaceId: z.string().nullable(),
+				tags: z.array(z.string().min(1).max(40)).max(5),
+			}),
+		)
+		.max(4),
+	resolvedUnknownIds: z.array(z.string().min(1)).max(5),
+});
+export type UserMemoryExtract = z.infer<typeof userMemoryExtractSchema>;
+
+export interface DriveStatus {
+	readonly running: boolean;
+	readonly lastStage: DriveStage | null;
+	readonly lastStepAt: number | null;
+	readonly lastThought: string | null;
+	readonly lastUserFocus: string | null;
+	readonly lastInterestTopic: string | null;
+	readonly recentActions: readonly string[];
+	readonly lastError: string | null;
+}
+
+export interface ToolSpec {
+	readonly name: string;
+	readonly description: string;
+	readonly parameters: Record<string, unknown>;
+}
+
+export interface ToolCallRequest {
+	readonly id: string;
+	readonly name: string;
+	readonly arguments: string;
+}
+
+export interface SearchSource {
+	readonly title: string;
+	readonly url: string;
+}
+
+export interface WebSearchResult {
+	readonly summary: string;
+	readonly sources: readonly SearchSource[];
+}
+
+export interface SandboxRunResult {
+	readonly exitCode: number | null;
+	readonly timedOut: boolean;
+	readonly aborted: boolean;
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly durationMs: number;
+}

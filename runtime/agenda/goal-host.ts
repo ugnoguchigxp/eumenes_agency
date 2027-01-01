@@ -58,6 +58,8 @@ interface Opportunity {
 	readonly active: boolean;
 	readonly busy: boolean;
 	readonly scopeKey: string;
+	/** End of an ongoing conversation, for new goal work only. */
+	readonly conversationUntil?: number | null;
 }
 
 interface GoalVerification {
@@ -280,6 +282,16 @@ export async function openGoalHost(options: GoalHostOptions) {
 			return "quiet";
 		return null;
 	};
+	const conversationEnd = (state: Opportunity) =>
+		state.conversationUntil ??
+		(agenda?.scopeKey === state.scopeKey
+			? agenda.agent.conversationUntil()
+			: null);
+	const conversationInProgress = () =>
+		now() < (conversationEnd(options.opportunity()) ?? -Infinity);
+	const planningBlock = (scopeKey: string) =>
+		idleBlock(scopeKey) ??
+		(conversationInProgress() ? "conversation_busy" : null);
 	const authorizedGoal = (work: GoalWork, completedRevision?: number) => {
 		const request = work.request;
 		if (
@@ -353,7 +365,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 			)
 		)
 			return "work_in_progress";
-		return idleBlock(work.scopeKey);
+		return planningBlock(work.scopeKey);
 	};
 	const checkMemory = async <T>(
 		scopeKey: string,
@@ -743,7 +755,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 					if (
 						signal.aborted ||
 						!guard(db) ||
-						idleBlock(scopeKey) ||
+						planningBlock(scopeKey) ||
 						digestNotes(researchNotes(scopeKey)) !== researchDigest
 					)
 						return null;
@@ -804,7 +816,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 		signal: AbortSignal,
 		rows: WorkRecord[],
 	) => {
-		if (signal.aborted || idleBlock(scopeKey)) return;
+		if (signal.aborted || planningBlock(scopeKey)) return;
 		if (rows.length >= options.workLimit()) {
 			trace("work_blocked", { scopeKey, reason: "budget_exhausted" });
 			return;
@@ -830,7 +842,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 			retryPlan();
 			return;
 		}
-		if (signal.aborted || idleBlock(scopeKey)) return;
+		if (signal.aborted || planningBlock(scopeKey)) return;
 		const shown = items.map(({ text: _text, ...ref }) => ref);
 		const notes = researchNotes(scopeKey);
 		const researchDigest = digestNotes(notes);
@@ -931,10 +943,10 @@ export async function openGoalHost(options: GoalHostOptions) {
 			agent.infoChanged(now());
 			const step = await agent.step(
 				now(),
-				() => ({ busy: idleBlock(scopeKey) !== null }),
+				() => ({ busy: planningBlock(scopeKey) !== null }),
 				signal,
 			);
-			if (signal.aborted || agenda !== state || idleBlock(scopeKey)) return;
+			if (signal.aborted || agenda !== state || planningBlock(scopeKey)) return;
 			if (!step.plan) {
 				if (!signal.aborted) retryPlan();
 				return;
@@ -949,7 +961,7 @@ export async function openGoalHost(options: GoalHostOptions) {
 			retried = false;
 			retryAt = null;
 			trace("goal_analysis", decision);
-			if (signal.aborted || agenda !== state || idleBlock(scopeKey)) return;
+			if (signal.aborted || agenda !== state || planningBlock(scopeKey)) return;
 			plannedKey = key;
 			plannedAt = now();
 			const proposal = decision.delegation;
@@ -1014,12 +1026,13 @@ export async function openGoalHost(options: GoalHostOptions) {
 			try {
 				await plan(scopeKey, signal, rows);
 			} finally {
-				if (signal.aborted) wakeRequested = true;
+				if (signal.aborted || conversationInProgress()) wakeRequested = true;
 			}
 		});
 
 	const nextAt = () => {
-		const { active, scopeKey } = options.opportunity();
+		const opportunity = options.opportunity();
+		const { active, scopeKey } = opportunity;
 		if (!active || !options.scopes().includes(scopeKey)) return null;
 		const at = now();
 		if (workRows().some(open)) return Math.max(at, lastTickAt + 1000);
@@ -1035,17 +1048,23 @@ export async function openGoalHost(options: GoalHostOptions) {
 			.list(scopeAccess(scopeKey), "mock")
 			.flatMap(({ goal }) => (goal?.status === "adopted" ? [goal] : []));
 		if (goals.length) {
-			due.push(
+			const planningDue = [
 				wakeRequested || lastTickScope !== scopeKey
 					? at
 					: lastTickAt + IDLE_PLAN_MS,
-			);
-			if (retryAt !== null) due.push(retryAt);
+			];
+			if (retryAt !== null) planningDue.push(retryAt);
 			for (const goal of goals) {
 				const prep = store.preparation(goal.goalId, goal.revision);
 				if (prep?.note && prep.startedAt + analysisMs > lastTickAt)
-					due.push(prep.startedAt + analysisMs);
+					planningDue.push(prep.startedAt + analysisMs);
 			}
+			due.push(
+				Math.max(
+					conversationEnd(opportunity) ?? -Infinity,
+					Math.min(...planningDue),
+				),
+			);
 		}
 		return due.length ? Math.max(q.allUntil ?? at, Math.min(...due)) : null;
 	};

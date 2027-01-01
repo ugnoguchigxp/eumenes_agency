@@ -411,11 +411,13 @@ export function createGoalStore(
 					design_digest: string | null;
 				},
 				[string, string, string, number, string, string, string]
-			>(`
+			>(
+				`
 			SELECT id, design_note_id, design_digest FROM goal_permits WHERE principal=? AND scope_key=? AND goal_id=?
 			AND goal_revision=? AND toolchain=? AND workspace=? AND impact=? AND revoked=0 AND mode='mock'
 			ORDER BY rowid DESC LIMIT 1
-		`)
+		`,
+			)
 			.get(
 				principal,
 				goal.scopeKey,
@@ -476,8 +478,10 @@ export function createGoalStore(
 		revision: number,
 	) =>
 		!db
-			.query(`SELECT 1 FROM goal_progress
-			WHERE principal=? AND goal_id=? AND goal_revision=? AND mode='goal'`)
+			.query(
+				`SELECT 1 FROM goal_progress
+			WHERE principal=? AND goal_id=? AND goal_revision=? AND mode='goal'`,
+			)
 			.get(principal, id, revision);
 
 	function chooseSlot(db: Database, access: GoalAccess) {
@@ -793,9 +797,11 @@ export function createGoalStore(
 				const prepared = save(db);
 				if (!prepared) return null;
 				if (prepared.note && !preparation(db, goal.goalId, goal.revision)?.note)
-					db.query(`UPDATE goal_permits SET design_note_id=?, design_digest=?
+					db.query(
+						`UPDATE goal_permits SET design_note_id=?, design_digest=?
 					WHERE principal=? AND scope_key=? AND goal_id=? AND goal_revision=?
-					AND design_note_id IS NULL AND revoked=0 AND mode='mock'`).run(
+					AND design_note_id IS NULL AND revoked=0 AND mode='mock'`,
+					).run(
 						prepared.note.id,
 						prepared.note.digest,
 						access.principal,
@@ -803,12 +809,10 @@ export function createGoalStore(
 						goal.goalId,
 						goal.revision,
 					);
-				db.query(`INSERT INTO goal_preparations VALUES (?, ?, ?)
-				ON CONFLICT(goal_id, goal_revision) DO UPDATE SET payload=excluded.payload`).run(
-					goal.goalId,
-					goal.revision,
-					JSON.stringify(prepared),
-				);
+				db.query(
+					`INSERT INTO goal_preparations VALUES (?, ?, ?)
+				ON CONFLICT(goal_id, goal_revision) DO UPDATE SET payload=excluded.payload`,
+				).run(goal.goalId, goal.revision, JSON.stringify(prepared));
 				return prepared;
 			}),
 		goal: (access: GoalAccess, id: string) =>
@@ -876,8 +880,10 @@ export function createGoalStore(
 				}
 				if (prior) revokePermit(db, prior.id);
 				const id = randomUUID();
-				db.query(`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision, toolchain, workspace, impact, design_note_id, design_digest)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+				db.query(
+					`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision, toolchain, workspace, impact, design_note_id, design_digest)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				).run(
 					id,
 					access.principal,
 					goal.scopeKey,
@@ -930,8 +936,10 @@ export function createGoalStore(
 					return "goal_mode_conflict";
 				if (
 					db
-						.query(`SELECT 1 FROM goal_work WHERE principal=?
-					AND mode='goal' AND state IN ('reserved','accepted','confirmation_pending')`)
+						.query(
+							`SELECT 1 FROM goal_work WHERE principal=?
+					AND mode='goal' AND state IN ('reserved','accepted','confirmation_pending')`,
+						)
 						.get(work.principal)
 				)
 					return "goal_work_busy";

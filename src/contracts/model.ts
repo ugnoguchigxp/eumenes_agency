@@ -90,11 +90,7 @@ export interface Opportunity {
 	readonly id: string;
 	readonly at: number;
 	readonly trigger:
-		| "turn_end"
-		| "idle"
-		| "result_received"
-		| "review_due"
-		| "recall";
+		"turn_end" | "idle" | "result_received" | "review_due" | "recall";
 	readonly presence: Presence;
 	readonly foregroundBusy: boolean;
 	readonly playerBusy: boolean;
@@ -131,11 +127,7 @@ export interface ToolCapability {
 }
 
 export type IntentState =
-	| "proposed"
-	| "adopted"
-	| "held"
-	| "completed"
-	| "abandoned";
+	"proposed" | "adopted" | "held" | "completed" | "abandoned";
 
 export interface Intent {
 	readonly id: string;
@@ -171,11 +163,7 @@ export interface Intent {
 
 export type CandidateKind = "question" | "propose" | "share" | "tool";
 export type CandidateState =
-	| "pending"
-	| "held"
-	| "reserved"
-	| "executing"
-	| "closed";
+	"pending" | "held" | "reserved" | "executing" | "closed";
 export type HoldReason =
 	| "blocked_physical"
 	| "deferred"
@@ -183,11 +171,7 @@ export type HoldReason =
 	| "after_failure"
 	| "awaiting_outcome";
 export type ClosedReason =
-	| "fulfilled"
-	| "expired"
-	| "superseded"
-	| "dismissed"
-	| "goal_terminal";
+	"fulfilled" | "expired" | "superseded" | "dismissed" | "goal_terminal";
 
 export interface Candidate {
 	readonly id: string;

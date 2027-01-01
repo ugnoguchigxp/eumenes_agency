@@ -145,9 +145,11 @@ export function insertGoalPermit(
 ) {
 	const id = randomUUID();
 	const scope = normalizedPermitScope(grant.scope);
-	db.query(`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision,
+	db.query(
+		`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision,
 		toolchain, workspace, impact, mode, scope_json, grant_operation_key, policy_key, policy_generation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'goal', ?, ?, ?, ?)`).run(
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'goal', ?, ?, ?, ?)`,
+	).run(
 		id,
 		row.principal,
 		row.ledgerScope,

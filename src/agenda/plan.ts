@@ -25,8 +25,7 @@ import {
 	drawsOnMemory,
 	holdsElsewhere,
 	isRecordRef,
-	sameTopic,
-	tiesToLatest,
+	relatesToLatest,
 } from "./pacing.ts";
 import {
 	asData,
@@ -92,9 +91,12 @@ export async function plan(
 	const plansNow = hostNow.plans.filter(
 		(x) => recordHeld(st, `plan:${x.ref}`, x.text) === null,
 	);
-	const goalsNow = hostNow.goals.filter(
-		(x) => recordHeld(st, `goal:${x.ref}`, x.text) === null,
-	);
+	const inConversation = holdsElsewhere(st, now);
+	const goalsNow = inConversation
+		? []
+		: hostNow.goals.filter(
+				(x) => recordHeld(st, `goal:${x.ref}`, x.text) === null,
+			);
 	const conflictsNow = hostNow.conflicts.filter(
 		(x) => recordHeld(st, `conflict:${x.ref}`, x.text) === null,
 	);
@@ -109,7 +111,8 @@ export async function plan(
 		covering?.id,
 	);
 	const researching = st.researching;
-	const goalContext = retry ? null : (st.deps.goalContext?.() ?? null);
+	const goalContext =
+		retry || inConversation ? null : (st.deps.goalContext?.() ?? null);
 	// The focus the plan names is that of the user's latest words as it reads them now.
 	const latestUser = st.said.filter((s) => s.who === "user").at(-1) ?? null;
 	const prompt = planData({
@@ -133,6 +136,7 @@ export async function plan(
 			: null,
 		quiet: st.quiet,
 		lastFocus: st.focus?.topic ?? null,
+		inConversation,
 		nothingToSay: digging,
 		refusedLastDig: retry?.refusals ?? [],
 	});
@@ -334,14 +338,11 @@ export async function plan(
 			why("needs_user_reason");
 			continue;
 		}
-		// In a talk, what is drawn from the memory, the interests or a note ties into it too: the
-		// user's latest words among its refs, or a note made from them (user, 2026-11-10: "Qwenとか
-		// ダリオアモデイとか、今の会話に関係無いメモリを拾ってくるべきでは無い…共通点があるなら優秀").
+		// Stored context can inform a candidate about the current topic.
 		if (
-			holdsElsewhere(st, now) &&
+			inConversation &&
 			drawsOnMemory(refs) &&
-			!tiesToLatest(st, refs) &&
-			!sameTopic(a.topic, focus)
+			!relatesToLatest(st, a.topic, refs)
 		) {
 			why("off_topic");
 			continue;

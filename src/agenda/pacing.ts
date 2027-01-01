@@ -81,18 +81,14 @@ export const order = (a: AgendaItem, b: AgendaItem) =>
 	b.value - a.value ||
 	a.createdAt - b.createdAt;
 
-/**
- * Does the item tie into what the user talks about now: the topic of their latest words, as the
- * plan named both (focus), or refs on their latest two lines, the agent's words since, or a note
- * made from them? What the user asked for always does. Any words of the last five minutes let a
- * question on the heater through twenty seconds after the user turned to a cat that had died
- * (the CLI, 2026-11-10 874 s; review 2026-11-10 evening 3.5).
- */
+/** Does the item answer the user's latest topic, an explicit request, or a promise? */
 export const connected = (st: AgendaState, i: AgendaItem) =>
 	i.requested ||
 	i.promised ||
-	onFocus(st, i) ||
-	tiesToLatest(st, [...i.refs, ...(i.noteId ? [`note:${i.noteId}`] : [])]);
+	relatesToLatest(st, i.topic, [
+		...i.refs,
+		...(i.noteId ? [`note:${i.noteId}`] : []),
+	]);
 
 /**
  * Two names the plan gave are one topic: the same, or one inside the other ("猫" and "猫の話"),
@@ -102,16 +98,6 @@ export const sameTopic = (a: string | undefined, b: string | undefined) => {
 	const x = normalize(a ?? "");
 	const y = normalize(b ?? "");
 	return x !== "" && y !== "" && (x.includes(y) || y.includes(x));
-};
-
-/**
- * The item's topic is the one the plan named for the user's latest words, or for the words before
- * them while the plan has not read the latest yet (the reply comes before that plan).
- */
-export const onFocus = (st: AgendaState, i: AgendaItem) => {
-	if (st.focus === null || !sameTopic(i.topic, st.focus.topic)) return false;
-	const users = st.said.filter((s) => s.who === "user").slice(-2);
-	return users.some((u) => u.id === st.focus!.userId);
 };
 
 /** Refs that tie into words in `recent`, or into a note made from them. */
@@ -128,13 +114,24 @@ const tiesTo = (
 	return notes(st).some((n) => noteIds.includes(n.id) && fromRecent(n.refs));
 };
 
-/** Refs on the user's latest two lines or the agent's words since, or a note made from them. */
-export const tiesToLatest = (st: AgendaState, refs: readonly string[]) => {
-	const users = st.said.filter((s) => s.who === "user");
-	const from = users.at(-2) ?? users.at(-1);
-	if (!from) return false;
-	const since = st.said.slice(st.said.indexOf(from)).map((s) => s.id);
-	return tiesTo(st, refs, new Set(since));
+/** Use the plan's topic for the latest utterance, or its immediate evidence until it is named. */
+export const relatesToLatest = (
+	st: AgendaState,
+	topic: string | undefined,
+	refs: readonly string[],
+) => {
+	const latest = lastUser(st);
+	if (latest < 0) return false;
+	const user = st.said[latest]!;
+	if (topic && st.focus?.userId === user.id)
+		return sameTopic(topic, st.focus.topic);
+	const turn = st.said.slice(latest).filter((s) => s.who !== "own");
+	return tiesTo(st, refs, new Set(turn.map((s) => s.id)));
+};
+
+const lastUser = (st: AgendaState, end = st.said.length) => {
+	for (let j = end - 1; j >= 0; j--) if (st.said[j]!.who === "user") return j;
+	return -1;
 };
 
 /** Refs on words of the last few minutes (anyone's), or a note made from them: the talk goes on. */
@@ -169,11 +166,7 @@ export const topicGone = (st: AgendaState, i: AgendaItem, now: number) =>
  */
 export const replyAsk = (st: AgendaState, now: number): AgendaItem | null => {
 	if (st.stopped || speechQuiet(st, now)) return null;
-	const lastUser = (end: number) => {
-		for (let j = end - 1; j >= 0; j--) if (st.said[j]!.who === "user") return j;
-		return -1;
-	};
-	const k = lastUser(st.said.length);
+	const k = lastUser(st);
 	if (k < 0) return null;
 	const user = st.said[k]!;
 	const before = st.said[k - 1];
@@ -196,12 +189,12 @@ export const replyAsk = (st: AgendaState, now: number): AgendaItem | null => {
 		.sort(order);
 	const tied = asks.find((i) => connected(st, i));
 	if (tied) return tied;
-	const j = lastUser(k);
+	const j = lastUser(st, k);
 	const fresh = j < 0 || user.at - st.said[j]!.at >= FRESH_TALK_MS;
 	// The first words in a while may get a general question; one drawn from the memory, the
 	// interests or a note only when it ties in (the CLI, 2026-11-10: "猫を飼ってるんですよ" got
 	// "最近ジョギング以外で休日に楽しみにしていることは？", and "なんでジョギングの話を振りましたか？").
-	return fresh ? (asks.find((i) => !drawsOnMemory(i.refs)) ?? null) : null;
+	return fresh ? (asks.find((i) => i.refs.length === 0) ?? null) : null;
 };
 
 /** Refs that draw on what the host holds (memory, plans, goals, conflicts), or a note. */
@@ -217,7 +210,11 @@ export const drawsOnMemory = (refs: readonly string[]) =>
  * talking about, and the user asked for quiet.
  */
 export const holdsElsewhere = (st: AgendaState, now: number) =>
-	st.lastUserAt !== null && now - st.lastUserAt <= TOPIC_RECENT_MS;
+	now < (conversationUntil(st) ?? -Infinity);
+
+/** The turn may still continue until this point. */
+export const conversationUntil = (st: AgendaState) =>
+	st.lastUserAt === null ? null : st.lastUserAt + TOPIC_RECENT_MS + 1;
 
 /** What may be said now, best first. */
 export const speakable = (st: AgendaState, now: number) =>

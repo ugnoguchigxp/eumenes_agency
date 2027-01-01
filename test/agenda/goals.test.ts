@@ -3,7 +3,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { READ_NOTE, SHOW_NOTE } from "../../src/agenda/index.ts";
-import { RESEARCH_RETRY_MS } from "../../src/agenda/contracts.ts";
+import {
+	RESEARCH_RETRY_MS,
+	TOPIC_RECENT_MS,
+} from "../../src/agenda/contracts.ts";
 import { withGoalReplyTools } from "../../runtime/agenda/agenda-goals.ts";
 import {
 	openGoalHost,
@@ -234,6 +237,42 @@ async function hostFixture(
 
 const expectOpen = (host: GoalHost) =>
 	expect(host.list()[2]?.goal?.status).toBe("adopted");
+
+integration(
+	"new goal work waits for the conversation to become idle",
+	async () => {
+		let planned = 0;
+		const f = await hostFixture({
+			prepare(ctx) {
+				planned++;
+				return fixtureDelegation(ctx);
+			},
+		});
+		try {
+			await f.register();
+			f.host.observe({
+				id: "chat",
+				who: "user",
+				text: "雨の石畳を描いた短編が面白かったです。",
+				at: f.clock.at,
+			});
+			const idleAt = f.clock.at + TOPIC_RECENT_MS + 1;
+			expect(f.host.nextAt()).toBe(idleAt);
+			f.clock.at = idleAt - 1;
+			await f.host.tick();
+			expect(planned).toBe(0);
+			expectOpen(f.host);
+			expect(f.mock.requests()).toHaveLength(0);
+			expect(f.host.nextAt()).toBe(idleAt);
+			f.clock.at = idleAt;
+			await f.host.tick();
+			expect(planned).toBe(1);
+			expect(f.host.notes()).toHaveLength(1);
+		} finally {
+			await f.close();
+		}
+	},
+);
 
 integration(
 	"a failed preparation plan wakes again without waiting for the next conversation",

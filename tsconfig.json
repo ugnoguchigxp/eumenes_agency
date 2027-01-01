@@ -22,7 +22,8 @@
 		"scripts",
 		"eval",
 		"standalone",
-		"examples"
+		"examples",
+		"experiment"
 	],
 	"exclude": ["node_modules", "dist"]
 }

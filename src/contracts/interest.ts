@@ -61,8 +61,7 @@ export const interestUpdate = z.strictObject({
 	evidenceRefs: refs,
 });
 export type InterestOp =
-	| z.infer<typeof interestAdd>
-	| z.infer<typeof interestUpdate>;
+	z.infer<typeof interestAdd> | z.infer<typeof interestUpdate>;
 
 export const iUpdateSchema = z.strictObject({
 	...fUpdateSchema.shape,

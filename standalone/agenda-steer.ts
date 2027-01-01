@@ -50,11 +50,7 @@ export interface SteerTargetPort {
 		  }
 		| {
 				readonly status:
-					| "empty"
-					| "busy"
-					| "boundary_settled"
-					| "closed"
-					| "invalid_boundary";
+					"empty" | "busy" | "boundary_settled" | "closed" | "invalid_boundary";
 		  };
 	settle(
 		batchId: symbol,
@@ -72,9 +68,7 @@ export interface SteerInboxPort {
 		| { readonly status: "opened"; readonly target: SteerTargetPort }
 		| {
 				readonly status:
-					| "invalid_target"
-					| "generation_conflict"
-					| "target_limit";
+					"invalid_target" | "generation_conflict" | "target_limit";
 		  };
 }
 

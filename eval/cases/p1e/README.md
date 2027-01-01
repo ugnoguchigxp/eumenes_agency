@@ -432,7 +432,7 @@ JSON は `tools/` の作成用ソースから生成する（手で編集しな�
 
 ```sh
 bun run eval/cases/p1e/tools/build.ts   # dev/unseen の *.json を作り直す（既存の *.json は消える）。手がかりの均衡も検査する
-bunx oxfmt eval/cases/p1e               # 整形（これが仕上げ）
+bun fmt eval/cases/p1e               # 整形（これが仕上げ）
 bun run eval/cases/p1e/tools/readme.ts  # この README を作り直す
 bun run eval/cases/p1e/tools/build.ts --check  # ディスク上の JSON が生成結果と一致するか、手がかりの均衡が保たれているか（何も書かず、差や偏りがあれば終了コード1）
 ```

@@ -337,8 +337,10 @@ integration(
 				["unknown", 1],
 			] as const) {
 				const policy = readPolicy(workspace);
-				db.query(`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision, toolchain, workspace, impact, revoked, mode, scope_json)
-				VALUES (?, ?, 'explicit', ?, 1, ?, ?, 'read', ?, 'goal', ?)`).run(
+				db.query(
+					`INSERT INTO goal_permits (id, principal, scope_key, goal_id, goal_revision, toolchain, workspace, impact, revoked, mode, scope_json)
+				VALUES (?, ?, 'explicit', ?, 1, ?, ?, 'read', ?, 'goal', ?)`,
+				).run(
 					workspace,
 					key.principal,
 					key.goalId,
@@ -772,10 +774,10 @@ integration(
 				{ ...input, scopeKey: "explicit" },
 			);
 			db.query("INSERT INTO goal_slots VALUES ('owner', 1, ?)").run(goal.id);
-			db.query(`INSERT INTO goal_work (id, principal, goal_id, goal_revision, payload, state)
-			VALUES ('work', 'owner', ?, 1, '{"request":{"workId":"work"}}', 'accepted')`).run(
-				goal.id,
-			);
+			db.query(
+				`INSERT INTO goal_work (id, principal, goal_id, goal_revision, payload, state)
+			VALUES ('work', 'owner', ?, 1, '{"request":{"workId":"work"}}', 'accepted')`,
+			).run(goal.id);
 			return { principal: "owner", goalId: goal.id, goalRevision: 1 };
 		});
 		await old.close();

@@ -15,7 +15,7 @@ import {
 	type StepHost,
 } from "./contracts.ts";
 import { heldReason, recordHeld } from "./marks.ts";
-import { speechQuiet } from "./pacing.ts";
+import { holdsElsewhere, speechQuiet } from "./pacing.ts";
 import { composeData } from "./prompt.ts";
 import {
 	known,
@@ -129,6 +129,8 @@ export async function compose(
 				item,
 				note,
 				said: st.said,
+				inConversation:
+					!item.requested && !item.promised && holdsElsewhere(st, now),
 				known: known(st, forCall).filter(
 					(k) => recordHeld(st, `memory:${k.id}`, k.text) === null,
 				),
@@ -192,9 +194,9 @@ export async function compose(
 	if (utterance !== "") {
 		// Whole or in part: a sentence the agent already said is not said again.
 		const earlier = new Set(
-			st.said
-				.filter((s) => s.who !== "user")
-				.flatMap((s) => [normalize(s.text), ...sentences(s.text)]),
+			st.said.flatMap((s) =>
+				s.who === "user" ? [] : [normalize(s.text), ...sentences(s.text)],
+			),
 		);
 		// A topic is not held back for one sentence said before (by a reply, say): that sentence
 		// goes, the rest is said (user, 2026-11-09: "そこでしらべたのになんで見送りするの？").

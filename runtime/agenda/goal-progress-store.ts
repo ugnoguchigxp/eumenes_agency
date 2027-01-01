@@ -319,9 +319,11 @@ export function createGoalProgressStore(owners: {
 				(terminal(next.phase) &&
 					(work !== null || parkedAttempts(db, current).length > 0)));
 		const changed = db
-			.query(`UPDATE goal_progress SET progress_version=progress_version+1,
+			.query(
+				`UPDATE goal_progress SET progress_version=progress_version+1,
 			phase=?, current_work_id=?, due_at_ms=?, needs_enqueue=?, state_json=?
-			WHERE ${keyWhere} AND progress_version=?`)
+			WHERE ${keyWhere} AND progress_version=?`,
+			)
 			.run(
 				next.phase,
 				work,
@@ -379,10 +381,12 @@ export function createGoalProgressStore(owners: {
 			lastDecision: null,
 			problem: null,
 		};
-		db.query(`INSERT INTO goal_progress
+		db.query(
+			`INSERT INTO goal_progress
 			(principal, goal_id, goal_revision, ledger_scope, mode, progress_version, phase, delivery_conversation_id, needs_enqueue, state_json)
 			VALUES (?, ?, ?, ?, ?, 1, 'ready', ?, ?, ?)
-			ON CONFLICT(principal, goal_id, goal_revision) DO NOTHING`).run(
+			ON CONFLICT(principal, goal_id, goal_revision) DO NOTHING`,
+		).run(
 			principal,
 			goal.goalId,
 			goal.revision,
@@ -425,12 +429,16 @@ export function createGoalProgressStore(owners: {
 			return false;
 		return (
 			!db
-				.query(`SELECT 1 FROM goal_work WHERE principal=? AND goal_id=? AND mode='mock'
-			AND state IN ('reserved','accepted','confirmation_pending')`)
+				.query(
+					`SELECT 1 FROM goal_work WHERE principal=? AND goal_id=? AND mode='mock'
+			AND state IN ('reserved','accepted','confirmation_pending')`,
+				)
 				.get(key.principal, key.goalId) &&
 			!db
-				.query(`SELECT 1 FROM goal_reports WHERE principal=? AND mode='mock' AND state='pending'
-			AND json_extract(payload, '$.work.request.goalId')=?`)
+				.query(
+					`SELECT 1 FROM goal_reports WHERE principal=? AND mode='mock' AND state='pending'
+			AND json_extract(payload, '$.work.request.goalId')=?`,
+				)
 				.get(key.principal, key.goalId)
 		);
 	};
@@ -508,9 +516,11 @@ export function createGoalProgressStore(owners: {
 		},
 		progressRowsInTransaction(db: Database, onlyPending = false) {
 			return db
-				.query<ProgressRow, []>(`SELECT ${progressColumns} FROM goal_progress
+				.query<ProgressRow, []>(
+					`SELECT ${progressColumns} FROM goal_progress
 				WHERE mode='goal' ${onlyPending ? "AND needs_enqueue=1" : ""}
-				ORDER BY rowid`)
+				ORDER BY rowid`,
+				)
 				.all()
 				.map(decodeProgress);
 		},
@@ -580,8 +590,10 @@ export function createGoalProgressStore(owners: {
 		) {
 			return (
 				db
-					.query(`UPDATE goal_progress SET job_id=?, needs_enqueue=0
-				WHERE ${keyWhere} AND mode='goal' AND progress_version=? AND needs_enqueue=1`)
+					.query(
+						`UPDATE goal_progress SET job_id=?, needs_enqueue=0
+				WHERE ${keyWhere} AND mode='goal' AND progress_version=? AND needs_enqueue=1`,
+					)
 					.run(id, ...keyArgs(key), expectedVersion).changes === 1
 			);
 		},
@@ -616,13 +628,11 @@ export function createGoalProgressStore(owners: {
 				startedAt,
 				deliveryConversationId: null,
 			});
-			db.query(`UPDATE goal_progress SET mode='goal', needs_enqueue=1,
+			db.query(
+				`UPDATE goal_progress SET mode='goal', needs_enqueue=1,
 				state_json=json_set(state_json, '$.startedAt', ?, '$.sourceRef', ?)
-				WHERE ${keyWhere} AND mode='mock' AND phase='ready'`).run(
-				startedAt,
-				sourceRef,
-				...keyArgs(key),
-			);
+				WHERE ${keyWhere} AND mode='mock' AND phase='ready'`,
+			).run(startedAt, sourceRef, ...keyArgs(key));
 			return active(db, access, key);
 		},
 		authorizeWorkInTransaction(
@@ -1020,9 +1030,11 @@ export function createGoalProgressStore(owners: {
 				return { status: "stale" };
 			}
 			if (attempt)
-				db.query(`INSERT INTO goal_work
+				db.query(
+					`INSERT INTO goal_work
 				(id, principal, goal_id, goal_revision, payload, state, mode, dispatch_id)
-				VALUES (?, ?, ?, ?, ?, 'reserved', 'goal', ?)`).run(
+				VALUES (?, ?, ?, ?, ?, 'reserved', 'goal', ?)`,
+				).run(
 					attempt.id,
 					...keyArgs(key),
 					JSON.stringify(attempt),
@@ -1187,11 +1199,10 @@ export function createGoalProgressStore(owners: {
 			});
 			if (!next) return { status: "stale" };
 			if (observedAttempt) updateAttempt(db, observedAttempt, parked);
-			db.query(`INSERT INTO goal_observations
-				(principal, goal_id, goal_revision, producer, ref, version, digest) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
-				...identity,
-				observation.digest,
-			);
+			db.query(
+				`INSERT INTO goal_observations
+				(principal, goal_id, goal_revision, producer, ref, version, digest) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			).run(...identity, observation.digest);
 			return { status: "applied", progress: next, resultRef: observation.ref };
 		},
 		releaseGoalAttemptInTransaction(
@@ -1762,15 +1773,12 @@ export function createGoalProgressStore(owners: {
 		) {
 			if (!owners.ledgerAccess(access).scopeKeys.includes(scope))
 				throw new Error("goal_scope_forbidden");
-			db.query(`INSERT INTO goal_scope_controls (principal, scope_key, generation, speech_until_ms, all_until_ms)
+			db.query(
+				`INSERT INTO goal_scope_controls (principal, scope_key, generation, speech_until_ms, all_until_ms)
 				VALUES (?, ?, 1, ?, ?) ON CONFLICT(principal, scope_key) DO UPDATE SET
 				generation=goal_scope_controls.generation+1, speech_until_ms=excluded.speech_until_ms, all_until_ms=excluded.all_until_ms
-				WHERE goal_scope_controls.speech_until_ms IS NOT excluded.speech_until_ms OR goal_scope_controls.all_until_ms IS NOT excluded.all_until_ms`).run(
-				access.principal,
-				scope,
-				value.speechUntilMs,
-				value.allUntilMs,
-			);
+				WHERE goal_scope_controls.speech_until_ms IS NOT excluded.speech_until_ms OR goal_scope_controls.all_until_ms IS NOT excluded.all_until_ms`,
+			).run(access.principal, scope, value.speechUntilMs, value.allUntilMs);
 		},
 		adoptGoalCriteriaInTransaction(
 			db: Database,

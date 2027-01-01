@@ -16,7 +16,6 @@ import {
 	returnSummarySchema,
 	type ReportRef,
 	researchTtlMs,
-	TOPIC_RECENT_MS,
 	WRITE_AHEAD_MS,
 	speechIntervals,
 	type AgendaItem,
@@ -42,6 +41,7 @@ import {
 	askBlocked,
 	canDig,
 	connected,
+	conversationUntil,
 	holdsElsewhere,
 	endQuiet,
 	nextResearch,
@@ -152,6 +152,8 @@ export interface AgendaAgent {
 	nextAt(now: number, host?: StepHost): number | null;
 	/** Next plan if the host stays available and no new information arrives. */
 	nextPlanAt(now: number, host?: StepHost): number | null;
+	/** Earliest time at which the latest conversation is idle. */
+	conversationUntil(): number | null;
 	/** The host's answer to a research ticket: accepted, or refused (busy researcher). */
 	researchStarted(ticketId: string, accepted: boolean, at: number): void;
 	/**
@@ -292,7 +294,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 		if (st.stopped || paused(st, now) || host?.busy || host?.promisedOnly)
 			return null;
 		if (st.planDue) return Math.max(now, st.planRetryAt ?? now);
-		if (canDig(st, now)) return now;
+		if (host?.allowDig !== false && canDig(st, now)) return now;
 		return Math.max(now, wakeAt(now, host));
 	};
 	const infoChanged = (at: number) => {
@@ -533,7 +535,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				!item ||
 				item.status !== "doing" ||
 				speechQuiet(st, now) ||
-				speechHeld(st, item)
+				speechHeld(st, item) ||
+				(holdsElsewhere(st, now) && !connected(st, item))
 			)
 				dropReady();
 			else if (
@@ -603,7 +606,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			speechQuiet(st, now) ||
 			!item ||
 			item.status !== (s.held ? "doing" : "open") ||
-			speechHeld(st, item);
+			speechHeld(st, item) ||
+			(holdsElsewhere(st, now) && !connected(st, item));
 		if (stale) {
 			if (s.held) {
 				st.issued.delete(line.id);
@@ -793,15 +797,25 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 				st.researching = null;
 				if (t.kind === "research") researchFailed(t, now);
 			}
-			// The clock requests a plan, without inventing new information for a dig.
-			if (!st.planDue && wakeAt(now, host()) <= now) wantPlan(st);
+			// A host can authorize one dig after it commits the preceding plan.
+			// Consume it here, before the simultaneous periodic clock requests a plan.
+			const clock = host();
+			if (
+				clock.allowDig &&
+				!clock.busy &&
+				!clock.promisedOnly &&
+				canDig(st, now)
+			) {
+				st.dig = true;
+				wantPlan(st);
+			} else if (!st.planDue && wakeAt(now, clock) <= now) wantPlan(st);
 			const assigned = issueAssignments(now);
 			if (paused(st, now)) {
 				dropReady();
 				return { ...base, tickets: assigned, skipped: null };
 			}
 			// Nothing that may be said now: this very step digs (not the next one).
-			if (canDig(st, now)) {
+			if (clock.allowDig === undefined && canDig(st, now)) {
 				st.dig = true;
 				wantPlan(st);
 			}
@@ -857,8 +871,8 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 					skipped: st.stopped ? "stopped" : null,
 				};
 			}
-			// Nothing left to say and nothing on the way: the next plan digs into an interest.
-			if (canDig(st, now)) {
+			// Never queue a host-managed dig before the host adopts this result.
+			if (clock.allowDig === undefined && canDig(st, now)) {
 				st.dig = true;
 				wantPlan(st);
 			}
@@ -901,7 +915,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 								i.deferUntil ?? now,
 								// Research that does not tie into a talk waits for its end (nextResearch).
 								holdsElsewhere(st, now) && !connected(st, i)
-									? st.lastUserAt! + TOPIC_RECENT_MS + 1
+									? conversationUntil(st)!
 									: now,
 							),
 						);
@@ -935,7 +949,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 								i.deferUntil ?? 0,
 								// A topic from elsewhere, while the talk goes on: when the talk is over.
 								holdsElsewhere(st, now) && !connected(st, i)
-									? st.lastUserAt! + TOPIC_RECENT_MS + 1
+									? conversationUntil(st)!
 									: 0,
 							),
 						);
@@ -1350,6 +1364,7 @@ export function createAgendaAgent(deps: AgendaDeps): AgendaAgent {
 			st.epoch++;
 		},
 
+		conversationUntil: () => conversationUntil(st),
 		view: () => ({
 			items: structuredClone(st.items),
 			said: structuredClone(st.said),

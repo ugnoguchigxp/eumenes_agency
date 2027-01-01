@@ -46,8 +46,7 @@ export function agencyOutputContract(
 	purpose: "update" | "select",
 	options: OutputContractOptions,
 ):
-	| AgencyOutputContract<WireUpdate>
-	| AgencyOutputContract<ParticipationOutput> {
+	AgencyOutputContract<WireUpdate> | AgencyOutputContract<ParticipationOutput> {
 	const { condition } = options;
 	if (purpose === "update") {
 		const descriptions = [

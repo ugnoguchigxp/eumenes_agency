@@ -372,16 +372,34 @@ describe("under review: what rests on a corrected record is not said until it is
 		let marks: AgendaMarks = {};
 		const agent = make({
 			llm: scripted({
-				plan: (n) =>
-					n === 1 ? plan(add("ask", "好みは？", ["u1", "memory:m1"])) : plan(),
+				plan: (n) => ({
+					...plan(
+						...(n === 1
+							? [
+									{
+										...add("ask", "好みは？", ["u1", "memory:m1"]),
+										topic: "コーヒー",
+									},
+								]
+							: []),
+					),
+					focus: "コーヒー",
+				}),
 			}).llm,
 			known: () => [{ id: "m1", text: "コーヒーはブラック" }],
 			marks: () => marks,
 		});
-		agent.observe({ id: "u1", who: "user", text: "やあ", at: 0 });
+		agent.observe({
+			id: "u1",
+			who: "user",
+			text: "コーヒーを買ってきた",
+			at: 0,
+		});
 		agent.setQuiet({ scope: "speech", minutes: 10, at: 0 });
 		await agent.step(0, idle, sig());
-		agent.observe({ id: "u2", who: "user", text: "こんにちは", at: 1 });
+		agent.observe({ id: "u2", who: "user", text: "香りもいい", at: 1 });
+		agent.infoChanged(1);
+		await agent.step(1, () => ({ busy: false, speechStopped: true }), sig());
 		expect(agent.askForReply(2)?.text).toBe("好みは？");
 		marks = { underReview: ["memory:m1"] };
 		expect(agent.askForReply(3)).toBeNull();

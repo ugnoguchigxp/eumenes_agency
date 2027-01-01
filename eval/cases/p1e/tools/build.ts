@@ -1,8 +1,8 @@
 /**
  * Builds the static P1-E case JSON from the authoring sources in this directory.
  *   bun run eval/cases/p1e/tools/build.ts          # write eval/cases/p1e/{dev,unseen}/*.json
- *   bun run eval/cases/p1e/tools/build.ts --check  # fail if the files on disk differ (after oxfmt)
- * Run `bunx oxfmt eval/cases/p1e` afterwards (formatting is applied in a second step).
+ *   bun run eval/cases/p1e/tools/build.ts --check  # fail if the files on disk differ (after bun fmt)
+ * Run `bun fmt eval/cases/p1e` afterwards (formatting is applied in a second step).
  */
 import {
 	existsSync,

@@ -279,13 +279,10 @@ export function openApiMeter(path: string, limitUsd: number): ApiMeter {
 					(row.cacheWrites === "disabled" && row.provider !== "anthropic")
 				)
 					throw new Error("corrupt API ledger cache policy");
-				if (
-					!(
-						(row.provider === "anthropic" &&
-							row.model === "claude-haiku-5-5") ||
-						(row.provider === "openai" && row.model === "gpt-6-luna")
-					)
-				)
+				if (!(
+					(row.provider === "anthropic" && row.model === "claude-haiku-5-5") ||
+					(row.provider === "openai" && row.model === "gpt-6-luna")
+				))
 					throw new Error("corrupt API ledger model");
 				seen.add(row.id);
 				pending.set(row.id, row);

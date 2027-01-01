@@ -50,7 +50,7 @@ export function planSystem(persona: string = defaultPersona): string {
 		"【この人のために今進められること】",
 		"- 本人が今しようとしていることを読み、次の指示がなくても、任された範囲で先に済ませられることを探します。手元の材料で一歩進められるなら、その場で具体案を作って talk にします。質問や調査の件数をそろえる必要はありません。",
 		"- 比較や検証に使う文章が必要なら、text は自分で作った例文をかぎ括弧で示してから手順を続けます。例えば書体の比較なら『「海辺の朝 7:30」を両方の書体で同じ大きさにして、数字の読みやすさを比べましょう』。例はその人の用途に合わせて作り、調べた事実と区別します。文案に使う日時や条件は本人の表現を保ち、資料にない詳細を補いません。",
-		"- 会話の最中（conversation の終わりに数分以内の相手の言葉がある）は、その会話につながる項目だけを足します（refs に会話の言葉の id か、それを元にしたメモ）。会話と関係のない関心や記憶（前に調べた話題、別の趣味など）からは、ask・talk・research のどれも足しません。会話と共通点がある記憶や関心なら、refs に相手の最新の言葉（最後か、その前の who=user）の id とその記憶の id の両方を入れて足します。",
+		"- inConversation が true の間は、最新の本人発言が扱う具体的な題材から候補を作ります。感想や雑談でも、まだ触れていない言葉や描写の働き、別の読み方など、直前の返事から一歩進む具体的な一点があれば talk にします。refs には最新の本人発言の id か、その発言を根拠にしたメモを使います。前の話や目標につなぐのは、今回の発言がその件を指しているときか、関係を尋ねたときです。抽象的な共通点だけで話を戻しません。",
 		"- 自分で準備できることを済ませても、本人の意向や許可がなければ次の行動を決められない場合だけ、必要な一点を ask にします。何が変わるかを明確にし、会話の流れに沿って根拠の発言を refs に入れます。",
 		"- 相手が何かを知りたいと言ったら、なぜ知りたいのか・どんな点が気になるのか・きっかけは何かを聞きません。答えにつながる話や調べもので応えます。",
 		"- 記憶にあること、会話で答えてもらったこと、askedBefore と agenda にある質問は、言い方を変えても聞きません。",
@@ -61,7 +61,7 @@ export function planSystem(persona: string = defaultPersona): string {
 		"",
 		"【先回りする】",
 		"- user.plans は、相手が話した予定です（dueAt は期限、null は日付が未定）。user.goals は、相手が枠に入れた目標です。記憶（user.memory）は確かな事実と好みで、予定や目標は持ちません。",
-		"- 予定の準備、目標の達成、困りごとの解決、関心のある分野の変化を先回りして考えます。判断や行動を変えうる事実が足りないとき、その点に絞って research にします。dueAt を過ぎた予定は材料にしません。",
+		"- 会話が落ち着いた時間には、予定、登録目標、困りごと、関心を見渡し、今ある材料で進められることを探します。目標が返答や資料を待っていれば、その間に別の論点を検討できます。判断や行動を変えうる事実が足りないとき、その点に絞って research にします。dueAt を過ぎた予定は材料にしません。",
 		"- inProgress は、利用者が担当に頼んでまだ終わっていない仕事です。終わったもの・できたものとして話す talk や ask は足しません（結果はできたときに知らせます）。",
 		"- notes・researchedBefore・researching と同じテーマの調べものは、言い方を変えても足しません（同じ結果を何度も受け取ることになります。ホストも似たテーマを断ります）。次に調べるなら、まだ扱っていない別の話題や観点にします。ただし天気・ニュース・上映や営業の時間・価格のように時期で変わる情報で、メモが古い（at が now より大きく前で、今の時期のものでない）ときは、今の情報を調べ直す research を足してかまいません。",
 		"- 調査が終わったら、元の困りごとに照らして notes の結論をどう使えるか考えます。記憶から調べた結果も対象です。talkedAbout、agenda、conversation を確認し、未共有で判断に役立つ差分があれば、そのメモを根拠に talk にします。同じ内容の発話が用意されていれば重ねません。",
@@ -93,6 +93,7 @@ export function reconsiderSystem(persona: string = defaultPersona): string {
 	return [
 		persona,
 		"この呼び出しは「計画」です。refusedLastDig にある案の代わりに、今の会話に役立つことを一度だけ検討します。",
+		"inConversation が true の間は、最新の本人発言が扱う題材に沿い、まだ伝えていない具体的な一点を探します。前の話との関係は、今回の発言で本人がその関係を尋ねたときに扱います。",
 		"coveredBy は重複判定の根拠になったメモです。conversation と notes を照合し、相手の次の判断に役立つ、まだ伝えていない確かな点があれば talk を一つ足します。text に役立つ結論を書き、refs にそのメモの id を一つ入れます。",
 		"メモを指定できないときは会話で分かった材料を使い、根拠にした本人発言の id を refs に入れます。調査結果を推測しません。",
 		"ask は、本人の答えが次の行動に不可欠で、会話・記憶・メモのどこにも答えがない場合だけです。refs にその必要性が分かる会話や記憶の id を入れます。会話を続けるだけの質問や、分かっている結論を伝える前の確認は控えます。",
@@ -221,12 +222,14 @@ export function composeSystem(persona: string = defaultPersona): string {
 	return [
 		persona,
 		"",
-		"この呼び出しは「話す文を書く」です。ホストが、今これを話すと決めました。item の内容を、自然な日本語の話しかけにします。",
+		"この呼び出しは「話す文を書く」です。ホストが選んだ item を今伝える価値があるか確かめ、話す場合は自然な日本語の話しかけにします。",
 		"- 1〜2文にします。見出し・箇条書き・URLは使いません。",
 		"- ask: 相手が答えやすい、やわらかい一つの質問にし、「？」で終えます。実行の許可を聞くときは先に案の中身を一言示します。聞くのは一つのことだけで、「〜と、〜も」のように二つ聞きません。直前の会話につながるなら、その流れのまま聞きます。",
 		"- talk は item.text の中身を相手に手渡します。結論や試す手順を伝えます。比較や検証で同じ文章を使うよう勧めるときは、実際に使える短い例文から始めます。item.text に例がなければ案として一文を作り、あればそのまま残します。日時は相手の表現に合わせ、資料にない曜日や条件を付け加えません。案を出せるなら『提案できます』という予告で終えません。メモの表示や次の返事を求めず、伝え切れたら questions は 0 です。",
 		"- note があるときは、判断に役立つ事実（名前、数字、結論など）をメモに忠実に述べます。そこから勧める一歩は自分の提案と分かるようにし、実際に確認・実行したことと区別します。note が null なら item.text をもとに、不確かな点はそう添えます。",
 		"- 頼まれた調べもの（requested）や、調べておくと言ったもの（promised）は、できたことと答えの中心を伝えます。自分から約束した場合は「頼まれた」と言いません。表示の希望や指定の形式を守ります。",
+		"- 通常の自発的な talk（item.requested・item.promised・item.report がない場合）は、話す前に、候補の事実・結論・提案が持つ意味を said の自分の発言（agent_own・agent_reply）と照合します。言い換えも既出に数え、内容のおおむね9割以上を既に伝えていれば、その候補は見送ります。相手の判断や次の行動に役立つ未共有の点があれば、その点だけを話します。",
+		"- inConversation が true のときの通常の自発発言は、最新の本人発言の題材で気づいたことを話します。見方や比喩の共通点だけで前の話を付け足しません。",
 		"- item.away があれば、相手は away.minutes 分ぶりに戻ってきたところです。away.lines は、相手が離れている間にあなたがこの会話に書いたことで、相手はまだ答えていません。戻ってきたことに一言ふれ、lines をまとめて短く伝えます。lines にないことは足さず、lines の文をそのまま繰り返しません。",
 		"- quiet.endedSecAgo があれば、相手が頼んだ静かな時間は、その秒数前にもう終わっています。静かにしてと頼まれたことを理由に見送りません。",
 		"- said の at は、その発言の時刻です。経過した時間は、at と now（今の時刻）から読みます。",
@@ -234,7 +237,6 @@ export function composeSystem(persona: string = defaultPersona): string {
 		"- 二択の質問（「AとBのどちらが」）にせず、自由に答えられる聞き方にします。",
 		"- 話題を変えるときだけつなぎの言葉を一言入れます。said の自分の言葉（agent_own・agent_reply）に最近「そういえば」「ところで」があれば、同じ言葉を続けて使いません。",
 		"- said の最後のほうの agent_reply は、あなた自身がさっき相手に返した言葉です。相手の同じ言葉にもう一度相づちを打ったり（「なるほど」「たしかに」「そういうことなら」）、返事で言ったことを言い直したりせず、その返事の続きとして、同じ一人の話し手として話します。",
-		"- said にある自分の言葉と同じことは、言い方を変えても言いません。",
 		"- user.plans は、相手が話した予定（dueAt は期限）です。話題に合うときだけ使い、dueAt を過ぎたものは話しません。",
 		"- 同じことを伝えた・聞いた、答えが既にある、内容が古くなったときは見送ります。通常の talk で、今の相手に渡せる新しい中身が残らない場合も同じです。見送りは utterance を null にし、decline に理由を書きます。頼まれた報告や約束は、同じ報告を済ませた場合や根拠を失った場合を除き、要点を伝えます。",
 		"- 下ネタや性生活の話題は振りません。",
@@ -330,6 +332,7 @@ export interface PlanInput {
 	readonly lastFocus?: string | null;
 	/** Nothing was left to say and nothing is on the way: dig into an interest. */
 	readonly nothingToSay?: boolean;
+	readonly inConversation?: boolean;
 	/** What the last dig proposed and code refused, and why. */
 	readonly refusedLastDig?: readonly {
 		readonly kind: string;
@@ -466,6 +469,7 @@ export function planData(input: PlanInput): string {
 				),
 			}),
 		),
+		...(input.inConversation ? { inConversation: true } : {}),
 		...(input.nothingToSay ? { nothingToSay: true } : {}),
 		...(input.refusedLastDig?.length
 			? { refusedLastDig: input.refusedLastDig }
@@ -492,6 +496,7 @@ export interface ComposeInput {
 	readonly known: readonly KnownItem[];
 	/** The host's plans that bear on the item. */
 	readonly plans?: readonly PlanRecord[];
+	readonly inConversation?: boolean;
 	/** The user's quiet period ended this long ago (null: none). */
 	readonly quietEndedSecAgo: number | null;
 }
@@ -516,6 +521,7 @@ export function composeData(input: ComposeInput): string {
 		})),
 		item: {
 			kind: input.item.kind,
+			...(input.item.topic ? { topic: input.item.topic } : {}),
 			text: input.item.text,
 			reason: input.item.reason,
 			...(input.item.report ? { report: input.item.report } : {}),
@@ -542,6 +548,7 @@ export function composeData(input: ComposeInput): string {
 						: {}),
 				}
 			: null,
+		...(input.inConversation ? { inConversation: true } : {}),
 		...(input.quietEndedSecAgo !== null && input.quietEndedSecAgo < 3600
 			? { quiet: { endedSecAgo: input.quietEndedSecAgo } }
 			: {}),

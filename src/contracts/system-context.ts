@@ -93,9 +93,7 @@ export interface SelectSystemContextInput {
 
 /** Resolved once per logical call, before the budgeted attempt (including its retry). */
 export type SystemContextSource<T> =
-	| string
-	| WithInput<string>
-	| ((input: T) => string | WithInput<string>);
+	string | WithInput<string> | ((input: T) => string | WithInput<string>);
 
 export interface BackgroundSystemContext {
 	readonly update: SystemContextSource<UpdateSystemContextInput>;

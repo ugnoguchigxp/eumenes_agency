@@ -12,6 +12,7 @@ import {
 	createAgendaAgent,
 	START_PREPARATION,
 } from "../../src/agenda/index.ts";
+import { TOPIC_RECENT_MS } from "../../src/agenda/contracts.ts";
 import { createMockDocStore } from "../../runtime/agenda/docs.ts";
 import { openGoalHost, type GoalHost } from "../../runtime/agenda/goal-host.ts";
 import { openClaudeCodeMock } from "../../runtime/agenda/goal-mock.ts";
@@ -127,6 +128,7 @@ test.skipIf(!hasGoalSource())(
 			expect(
 				(await askResearch(workTools, "スコープ切替前の追加依頼")).content,
 			).toBe("refused: scope_changed");
+			env.clock.at += TOPIC_RECENT_MS + 1;
 			await host.tick();
 			expect(prompts.at(-1)).toContain("個人の保留調査");
 			expect(prompts.at(-1)).not.toContain("勤務先の保留調査");

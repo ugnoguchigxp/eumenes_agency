@@ -183,10 +183,7 @@ const decodedGoalResponse = z.strictObject({ step: goalStepSchema });
 const decodedVerificationResponse = z.strictObject({ step: decodedOptions[3] });
 
 type InvalidReason =
-	| "invalid_shape"
-	| "unoffered_ref"
-	| "wrong_snapshot"
-	| "review_missing";
+	"invalid_shape" | "unoffered_ref" | "wrong_snapshot" | "review_missing";
 type GoalStepResult =
 	| { status: "chosen"; step: GoalStep }
 	| { status: "invalid"; reason: InvalidReason };

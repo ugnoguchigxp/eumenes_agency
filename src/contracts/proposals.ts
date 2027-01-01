@@ -232,8 +232,7 @@ export const wireOpNames = {
 	],
 } as const;
 export type WireOpName =
-	| (typeof wireOpNames)["F"][number]
-	| (typeof wireOpNames)["B1"][number];
+	(typeof wireOpNames)["F"][number] | (typeof wireOpNames)["B1"][number];
 
 /** `state` carries: initialState, intent transition, belief/desire status, or candidate close reason. */
 const wireStates = [

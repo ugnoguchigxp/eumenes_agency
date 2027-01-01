@@ -7,6 +7,7 @@ import type {
 	AgendaGoalContext,
 	GoalWorkPlan,
 } from "../../src/agenda/index.ts";
+import { TOPIC_RECENT_MS } from "../../src/agenda/contracts.ts";
 import type { LlmPort } from "../../src/index.ts";
 import {
 	openGoalHost,
@@ -521,9 +522,10 @@ export async function runGoalScenario(
 			await host.tick();
 			assert.equal(modelCalls, 0);
 			assert.equal(mock.requests().length, 0);
+			env.clock.at += TOPIC_RECENT_MS + 1;
 			trace({
 				type: "conversation_idle",
-				at: ++env.clock.at,
+				at: env.clock.at,
 				data: { priorRequests: 0 },
 			});
 			env.opportunity.busy = false;

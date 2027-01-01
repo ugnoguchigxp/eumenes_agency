@@ -383,6 +383,8 @@ export type AgendaTicket =
 	  };
 
 export interface StepHost {
+	/** When supplied, dig only on a permitted step. Omit for automatic digging after new input. */
+	readonly allowDig?: boolean;
 	/** Next regular plan, even when speech is quiet. The host advances it after a completed plan. */
 	readonly periodicPlanAt?: number;
 	/** One earlier review requested by the host. Consumed by the host, not persisted or treated as new input. */

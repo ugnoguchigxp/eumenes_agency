@@ -1,12 +1,7 @@
 /** Provider-only schema factoring. It preserves every field and nullable alternative. */
 import type { ClientOptions } from "@anthropic-ai/sdk";
 export type Json =
-	| null
-	| boolean
-	| number
-	| string
-	| Json[]
-	| { [key: string]: Json };
+	null | boolean | number | string | Json[] | { [key: string]: Json };
 const object = (value: Json): value is { [key: string]: Json } =>
 	value !== null && typeof value === "object" && !Array.isArray(value);
 
