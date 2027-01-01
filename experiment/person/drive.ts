@@ -1,5 +1,5 @@
 import type { LunaClient } from "./luna.ts";
-import { markReady } from "./turn.ts";
+import { isFindingShare, markReady } from "./turn.ts";
 import { runAskPhase } from "./phases/ask.ts";
 import { runCuriosityPhase } from "./phases/curiosity.ts";
 import { authorized } from "./approval.ts";
@@ -226,6 +226,7 @@ export function createDriveEngine(input: {
 					chosen === "ask" &&
 					(!canDraftAsk ||
 						askAttempts >= 2 ||
+						input.store.draftAsks().some(isFindingShare) ||
 						(decision.nextAction === "ask" &&
 							!decision.speech &&
 							input.store.draftAsks().some((a) => !a.report && !a.proposalId)))

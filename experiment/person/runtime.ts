@@ -1,4 +1,6 @@
+import type { ProgressSink } from "./stream.ts";
 import { scopeOf } from "./approval.ts";
+import { isFindingShare } from "./turn.ts";
 import { deliver } from "./delivery.ts";
 import { createDriveEngine, type DriveEngine } from "./drive.ts";
 import { createExecutiveEngine, type ExecutiveEngine } from "./executive.ts";
@@ -61,6 +63,7 @@ export function createPersonRuntime(input: {
 	readonly luna: LunaClient;
 	readonly config: PersonConfig;
 	readonly emit: (event: DriveEvent) => void;
+	readonly onProgress?: ProgressSink;
 	readonly fetcher?: FetchLike;
 	readonly now?: () => number;
 }): PersonRuntime {
@@ -95,6 +98,7 @@ export function createPersonRuntime(input: {
 	let lastFeedPollAt = 0;
 	let driveRunning = false;
 	let speechBusy = false;
+	let announcedFindingWait: string | undefined;
 	let lastStage: DriveStage | null = null;
 	let lastStepAt: number | null = null;
 	let lastThought: string | null = null;
@@ -300,6 +304,7 @@ export function createPersonRuntime(input: {
 		luna: input.luna,
 		config: input.config,
 		emit,
+		...(input.onProgress ? { onProgress: input.onProgress } : {}),
 		getDriveStatus,
 		setQuiet,
 		approveDevelopment,
@@ -418,6 +423,25 @@ export function createPersonRuntime(input: {
 				lastAgentTextLength = evaluation.utterance.length;
 				unansweredProactive++;
 			} else if (evaluation.status === "held") {
+				if (
+					evaluation.codeGate &&
+					(evaluation.reason === "cooldown" ||
+						evaluation.reason === "max_unanswered")
+				) {
+					const note = drafts.find(isFindingShare);
+					if (note && announcedFindingWait !== note.id) {
+						announcedFindingWait = note.id;
+						emit({
+							type: "ask_held",
+							at: t,
+							id: note.id,
+							reason:
+								evaluation.reason === "max_unanswered"
+									? "調査メモは返答待ちです"
+									: "調査メモは発話間隔を空けてから共有を判断します",
+						});
+					}
+				}
 				if (!evaluation.codeGate && evaluation.id) {
 					input.store.incrementAskHold(evaluation.id, evaluation.reason, t);
 				}
@@ -540,9 +564,10 @@ export function createPersonRuntime(input: {
 			wakeLoop();
 			// Give the aborted Drive step a brief yield to release cleanly.
 			await sleepAbortable(0, new AbortController().signal);
-			const turnAbort = new AbortController();
+			const signal = lifeAbort?.signal ?? new AbortController().signal;
 			try {
-				const res = await executive.handleUserTurn(text, turnAbort.signal);
+				signal.throwIfAborted();
+				const res = await executive.handleUserTurn(text, signal);
 				lastReplyAt = now();
 				lastAgentTextLength = res.reply.length;
 				unansweredProactive = 0;

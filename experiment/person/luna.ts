@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import type {
 	Response,
+	ResponseCreateParamsNonStreaming,
 	ResponseInputItem,
 	ResponseOutputItem,
 } from "openai/resources/responses/responses";
@@ -9,6 +10,7 @@ import type { ReasoningEffort } from "openai/resources/shared";
 import type { z } from "zod";
 import { apiKeyFromEnvironment } from "../../standalone/api-keys.ts";
 import { openaiUsage, usageUsd } from "../../standalone/usage.ts";
+import { streamResponse, type ProgressSink } from "./stream.ts";
 import type { PersonStore } from "./store.ts";
 import type {
 	DriveStage,
@@ -41,7 +43,10 @@ export interface ToolTurnRequest {
 	readonly instructions: string;
 	readonly input: readonly ResponseInputItem[];
 	readonly tools: readonly ToolSpec[];
+	readonly parallelToolCalls?: boolean;
 	readonly replySchema?: z.ZodType;
+	readonly onProgress?: ProgressSink;
+	readonly holdReport?: boolean;
 	readonly maxOutputTokens?: number;
 }
 
@@ -74,10 +79,10 @@ export interface LunaClient {
 	webSearch(query: string, signal: AbortSignal): Promise<WebSearchResult>;
 }
 
-function outputTextOf(r: Response): string {
+function outputTextOf(r: Response, omitCommentary = false): string {
 	return r.output
 		.flatMap((i) =>
-			i.type === "message"
+			i.type === "message" && (!omitCommentary || i.phase !== "commentary")
 				? i.content.flatMap((c) => (c.type === "output_text" ? [c.text] : []))
 				: [],
 		)
@@ -174,6 +179,7 @@ export function createLunaClient(input: {
 	readonly maxUsd: number;
 	readonly today: () => string;
 	readonly client?: OpenAI;
+	readonly summaryEnabled?: boolean;
 }): LunaClient {
 	const apiKey = apiKeyFromEnvironment("openai");
 	if (!input.client && !apiKey) {
@@ -210,35 +216,55 @@ export function createLunaClient(input: {
 				16_000,
 				(req.maxOutputTokens ?? 1_500) + headroomFor(req.effort),
 			);
-			const response = await client.responses.create(
-				{
-					model: input.model,
-					instructions: req.instructions,
-					input: [...req.input],
-					store: false,
-					service_tier: "default",
-					reasoning: { effort: req.effort },
-					max_output_tokens: maxOutput,
-					...(req.replySchema
-						? {
-								text: {
-									format: zodTextFormat(req.replySchema, "person_reply"),
-								},
-							}
-						: {}),
-					tools: req.tools.map((t) => ({
-						type: "function" as const,
-						name: t.name,
-						description: t.description,
-						parameters: t.parameters,
-						strict: false,
-					})),
-				},
-				{ signal },
-			);
+			const params: ResponseCreateParamsNonStreaming = {
+				model: input.model,
+				instructions: req.instructions,
+				input: [...req.input],
+				store: false,
+				service_tier: "default",
+				reasoning: { effort: req.effort },
+				max_output_tokens: maxOutput,
+				...(req.replySchema
+					? {
+							text: {
+								format: zodTextFormat(req.replySchema, "person_reply"),
+							},
+						}
+					: {}),
+				...(req.parallelToolCalls === undefined
+					? {}
+					: { parallel_tool_calls: req.parallelToolCalls }),
+				tools: req.tools.map((t) => ({
+					type: "function" as const,
+					name: t.name,
+					description: t.description,
+					parameters: t.parameters,
+					strict: false,
+				})),
+			};
+			const stream = req.layer === "executive" ? req.onProgress : undefined;
+			const response = stream
+				? await streamResponse(
+						client,
+						params,
+						signal,
+						stream,
+						input.summaryEnabled ?? true,
+						req.holdReport ? "report" : req.replySchema ? "followup" : "plain",
+					)
+				: await client.responses.create(params, { signal });
 			const usd = record(req.layer, response);
 			signal.throwIfAborted();
-			const text = outputTextOf(response);
+			if (
+				stream &&
+				(response.status === "failed" || response.status === "incomplete")
+			)
+				throw new Error(
+					response.error?.message ??
+						response.incomplete_details?.reason ??
+						"回答を完了できませんでした",
+				);
+			const text = outputTextOf(response, !!stream);
 			const toolCalls = response.output.flatMap((i) =>
 				i.type === "function_call"
 					? [{ id: i.call_id, name: i.name, arguments: i.arguments }]

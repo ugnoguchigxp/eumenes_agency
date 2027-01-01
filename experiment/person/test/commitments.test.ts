@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { zodTextFormat } from "openai/helpers/zod";
 import type { LunaClient, ToolTurnRequest, ToolTurnResult } from "../luna.ts";
+import type { FetchLike } from "../web.ts";
 import { createPersonRuntime } from "../runtime.ts";
 import { createPersonStore } from "../store.ts";
 import { createSandbox } from "../sandbox.ts";
@@ -57,7 +58,13 @@ const waitFor = async (f: () => boolean) => {
 	expect(f()).toBe(true);
 };
 
-function fixture() {
+function fixture(
+	opts: {
+		interval?: number;
+		fetcher?: FetchLike;
+		previousQuestionMsAgo?: number;
+	} = {},
+) {
 	const dir = mkdtempSync(join(tmpdir(), "person-promises-"));
 	dirs.push(dir);
 	const store = createPersonStore(dir);
@@ -130,14 +137,25 @@ function fixture() {
 			};
 		},
 	};
+	if (opts.previousQuestionMsAgo !== undefined) {
+		store.appendChat({
+			role: "proactive",
+			purpose: "question",
+			text: "どの街を歩きたい？",
+			askId: "previous",
+			refs: [],
+			at: state.time - opts.previousQuestionMsAgo,
+		});
+	}
 	const runtime = createPersonRuntime({
 		store,
 		sandbox,
 		luna,
+		...(opts.fetcher ? { fetcher: opts.fetcher } : {}),
 		config: {
 			...defaultPersonConfig(dir),
 			stepDelayMs: 60000,
-			speakIntervalSec: 0,
+			speakIntervalSec: opts.interval ?? 0,
 		},
 		now: () => state.time,
 		emit: (e) => {
@@ -475,6 +493,7 @@ const note = {
 
 test("without a goal or new input, Drive investigates and hands the exact finding to ask", async () => {
 	const { state, store, runtime, calls } = fixture();
+	writeFileSync(join(store.sandboxDir, "inventory.csv"), "item,count\npens,3");
 	state.next = "knowledge";
 	let round = 0;
 	state.tools = async () =>
@@ -931,19 +950,43 @@ test("a local finding can be shared without a speculative web search or a second
 });
 test("local evidence requires a gap and still permits distinct external checks", async () => {
 	const { state, store, runtime, calls } = fixture();
-	writeFileSync(join(store.sandboxDir, "river.csv"), "川,湾曲");
+	store.writeWiki({
+		id: "river",
+		title: "川の観測値",
+		body: "A地点の昨年の水位は30cm。",
+	});
 	let n = 0;
-	state.tools = async () => {
+	state.tools = async (req) => {
 		n++;
-		if (n === 1) return tool("web_search", { query: "河川" });
-		if (n === 2)
+		if (n === 1) {
+			expect(JSON.stringify(req.input)).toContain("昨年の水位は30cm");
+			return tool("web_search", { query: "河川" });
+		}
+		if (n === 2) {
+			expect(JSON.stringify(req.input)).toContain("explain_missing_evidence");
 			return tool("web_search", { query: "河川", gap: "最新の水位" });
+		}
 		if (n === 3)
 			return tool("web_search", { query: " 河川 ", gap: "同じ情報" });
 		return done("水位を照合した");
 	};
 	expect(await runtime.submitUserMessage("川の観測値を外部と照合して")).toBe(
 		"水位を照合した",
+	);
+	expect(calls.filter((x) => x === "search")).toHaveLength(1);
+	await runtime.stop();
+});
+
+test("an unrelated sandbox file does not block a foreground web search", async () => {
+	const { state, store, runtime, calls } = fixture();
+	writeFileSync(join(store.sandboxDir, "inventory.csv"), "item,count\npens,3");
+	let round = 0;
+	state.tools = async () =>
+		round++ === 0
+			? tool("web_search", { query: "川の最新水位" })
+			: done("水位を確認した");
+	expect(await runtime.submitUserMessage("川の最新水位を調べて")).toBe(
+		"水位を確認した",
 	);
 	expect(calls.filter((x) => x === "search")).toHaveLength(1);
 	await runtime.stop();
@@ -1028,4 +1071,283 @@ test("independent research can check two external sources in a turn", async () =
 	};
 	await runtime.drive.step(controller().signal);
 	expect(calls.filter((x) => x === "search")).toHaveLength(2);
+});
+
+test("independent checks run with a local read and recent duplicates do not spend the budget", async () => {
+	const { state, store, runtime, calls, events } = fixture();
+	writeFileSync(join(store.sandboxDir, "river.csv"), "川,水位\nA,30cm");
+	state.next = "knowledge";
+	state.stage = () => ({ ...edit, decision: "skip" });
+	const signal = controller().signal;
+	const priorQuery = "national river course overview";
+	let round = 0;
+	state.tools = async () =>
+		round++ === 0 ? tool("web_search", { query: priorQuery }) : done();
+	await runtime.drive.step(signal);
+	expect(calls.filter((x) => x === "search")).toHaveLength(1);
+
+	round = 0;
+	state.tools = async () =>
+		round++ === 0
+			? {
+					...done(),
+					toolCalls: [
+						{
+							id: "local",
+							name: "sandbox_read",
+							arguments: '{"path":"river.csv"}',
+						},
+						...[
+							priorQuery,
+							"official gauge levels",
+							"flood bulletin",
+							"rainfall outlook",
+						].map((query) => ({
+							id: query,
+							name: "web_search",
+							arguments: JSON.stringify({
+								query,
+								gap: "公表値を照合する",
+								independent: true,
+							}),
+						})),
+					],
+				}
+			: done();
+	await runtime.drive.step(signal);
+	expect(calls.filter((x) => x === "search")).toHaveLength(3);
+	expect(
+		events.flatMap((event) =>
+			event.type === "drive_tool" && event.name === "web_search"
+				? [event.summary]
+				: [],
+		),
+	).toEqual([
+		`search: ${priorQuery}`,
+		"blocked: duplicate_query",
+		"search: official gauge levels",
+		"search: flood bulletin",
+		"blocked: turn_search_limit",
+	]);
+});
+
+for (const paired of [true, false]) {
+	test(
+		"research offers only usable tools after " +
+			(paired ? "two searches" : "a search followed by a primary source"),
+		async () => {
+			const pages: string[] = [];
+			const { state, runtime, events, calls } = fixture({
+				fetcher: async (url) => {
+					pages.push(String(url));
+					return new Response("一次資料に流路の記録があります。", {
+						headers: { "content-type": "text/plain" },
+					});
+				},
+			});
+			state.next = "knowledge";
+			state.stage = () => ({ ...edit, decision: "skip" });
+			let round = 0;
+			state.tools = async (req) => {
+				const offered = req.tools.map((t) => t.name);
+				round++;
+				if (round === 1) {
+					expect(offered).toContain("web_search");
+					expect(offered).toContain("fetch_url");
+					expect(req.instructions).toContain("残り2件");
+					expect(req.parallelToolCalls).not.toBe(false);
+					const first = tool("web_search", { query: "river map", gap: "流路" });
+					if (!paired) return first;
+					return {
+						...first,
+						toolCalls: [
+							...first.toolCalls,
+							{
+								name: "web_search",
+								id: "b",
+								arguments: JSON.stringify({
+									query: "historic canal archives",
+									gap: "旧版の記録",
+								}),
+							},
+						],
+					};
+				}
+				if (!paired && round === 2) {
+					expect(req.instructions).toContain("残り1件");
+					expect(req.parallelToolCalls).toBe(false);
+					expect(offered).toContain("fetch_url");
+					return tool("fetch_url", {
+						url: "https://example.org/river",
+						gap: "一次資料の記述",
+					});
+				}
+				expect(offered).not.toContain("web_search");
+				expect(offered).not.toContain("fetch_url");
+				expect(offered).toContain("wiki_read");
+				expect(offered).toContain("sandbox_read");
+				expect(req.instructions).not.toContain("Web検索");
+				return done("流路の記録を確認した");
+			};
+			await runtime.drive.step(controller().signal);
+			expect(round).toBe(paired ? 2 : 3);
+			expect(calls.filter((x) => x === "search")).toHaveLength(paired ? 2 : 1);
+			expect(pages).toHaveLength(paired ? 0 : 1);
+			expect(
+				events.filter((e) => e.type === "drive_tool" && e.blocked),
+			).toHaveLength(0);
+			expect(calls.at(-1)).toBe("knowledge_editorial");
+		},
+	);
+}
+
+function enqueueFinding(
+	store: ReturnType<typeof createPersonStore>,
+	at: number,
+) {
+	const n = store.writeWiki({
+		id: "river",
+		title: "旧河道",
+		body: "旧図では川が曲がる",
+		at,
+	});
+	return store.enqueueAsk({
+		...base,
+		at,
+		text: "明治の地図ではこの辺りは川の曲がり角でした。",
+		finding: {
+			id: n.id,
+			revision: n.revision!,
+			title: n.title,
+			summary: n.summary,
+			change: "旧河道の位置を確認",
+			refs: [],
+		},
+	}).ask!;
+}
+
+test("a finished note reaches the user after the reading interval while a previous question remains open", async () => {
+	const { state, runtime, store, events, calls } = fixture({
+		interval: 25,
+		previousQuestionMsAgo: 24_000,
+	});
+	const q = store.openQuestion()!;
+	expect(runtime.status().unansweredProactive).toBe(1);
+	const a = enqueueFinding(store, state.time);
+	const pending = store.enqueueAsk({
+		...base,
+		kind: "question",
+		text: "次は何を調べますか？",
+		at: state.time + 1,
+	}).ask!;
+	state.gate = async (prompt) => {
+		expect(
+			JSON.parse(prompt).candidates.map((c: { id: string }) => c.id),
+		).toEqual([a.id]);
+		return { ...gateReply(a.id), utterance: a.text, dropIds: [pending.id] };
+	};
+	const evaluate = (delay: number, extra = {}) =>
+		runtime.executive.evaluateAsks(
+			store.draftAsks(),
+			{
+				...speechGate,
+				lastAgentSpokeAt: state.time - delay,
+				unansweredProactive: 1,
+				...extra,
+			},
+			controller().signal,
+		);
+	for (const check of [
+		evaluate(24_999),
+		evaluate(30_000, { lastAgentTextLength: 750 }),
+		evaluate(44_000, { quietUntil: state.time + 1 }),
+		evaluate(44_000, { unansweredProactive: 2 }),
+		evaluate(44_000, { userTyping: true }),
+	]) {
+		expect((await check).status).toBe("held");
+	}
+	expect(calls).toEqual([]);
+	expect(await evaluate(44_000)).toMatchObject({
+		status: "spoken",
+		id: a.id,
+		purpose: "share",
+		droppedIds: [],
+	});
+	expect(store.openQuestion()?.id).toBe(q.id);
+	runtime.start();
+	try {
+		await waitFor(() => events.some((e) => e.type === "ask_held"));
+		expect(events.filter((e) => e.type === "ask_held")).toMatchObject([
+			{ id: a.id, reason: expect.stringContaining("発話間隔") },
+		]);
+		expect(events.some((e) => e.type === "ask_spoken")).toBe(false);
+		expect(store.draftAsks().find((d) => d.id === a.id)?.holds ?? 0).toBe(0);
+		state.time += 20_000;
+		runtime.resume();
+		await waitFor(() => events.some((e) => e.type === "ask_spoken"));
+	} finally {
+		await runtime.stop();
+	}
+	expect(store.recentChat().at(-1)).toMatchObject({
+		role: "proactive",
+		purpose: "share",
+		text: a.text,
+	});
+	expect(store.openQuestion()?.id).toBe(q.id);
+	expect(runtime.status().unansweredProactive).toBe(2);
+	expect(store.draftAsks().map((d) => d.id)).toEqual([pending.id]);
+});
+
+test("a finding keeps its completed wording when the gate approves sharing without a rewrite", async () => {
+	const { state, store, runtime } = fixture();
+	const a = enqueueFinding(store, state.time);
+	const evaluate = () =>
+		runtime.executive.evaluateAsks([a], speechGate, controller().signal);
+	state.gate = async () => gateReply(a.id, "question");
+	expect(await evaluate()).toMatchObject({
+		status: "held",
+		reason: "invalid_speech_purpose",
+		droppedIds: [],
+	});
+	state.gate = async () => ({ ...gateReply(a.id), utterance: null });
+	expect(await evaluate()).toMatchObject({
+		status: "spoken",
+		id: a.id,
+		purpose: "share",
+		utterance: a.text,
+	});
+});
+
+test("a queued result is spoken before a later question, and does not start another Ask", async () => {
+	const { state, runtime, store, events, calls } = fixture({ interval: 25 });
+	const a = enqueueFinding(store, state.time - 500);
+	const question = store.enqueueAsk({
+		...base,
+		kind: "question",
+		text: "どの街を歩きたい？",
+		at: state.time,
+	}).ask!;
+	state.next = "ask";
+	state.gate = async (prompt) => {
+		expect(
+			JSON.parse(prompt).candidates.map((c: { id: string }) => c.id),
+		).toEqual([a.id]);
+		return { ...gateReply(a.id), utterance: a.text, dropIds: [question.id] };
+	};
+	await runtime.drive.step(controller().signal);
+	expect(calls).not.toContain("ask_draft_output");
+	state.next = "rest";
+	runtime.start();
+	try {
+		await waitFor(() => events.some((e) => e.type === "ask_spoken"));
+	} finally {
+		await runtime.stop();
+	}
+	expect(store.recentChat().at(-1)).toMatchObject({
+		role: "proactive",
+		purpose: "share",
+		text: a.text,
+	});
+	expect(store.draftAsks().map((d) => d.id)).toEqual([question.id]);
+	expect(events.filter((e) => e.type === "ask_dropped")).toEqual([]);
 });

@@ -8,6 +8,7 @@
  */
 import { createInterface, emitKeypressEvents } from "node:readline";
 import { resolve } from "node:path";
+import { Writable } from "node:stream";
 import { printAbove } from "../../standalone/chat-loop.ts";
 import { createLunaClient } from "./luna.ts";
 import { createPersonRuntime } from "./runtime.ts";
@@ -18,6 +19,7 @@ import {
 	type DriveEvent,
 	type PersonConfig,
 } from "./types.ts";
+import { clean, cyan, dim, createTurnOutput } from "./turn-output.ts";
 import { DEFAULT_FEEDS } from "./web.ts";
 
 const DEFAULT_DATA_DIR = resolve(import.meta.dir, "../../data/person");
@@ -39,6 +41,8 @@ interface CliOptions {
 	readonly help: boolean;
 	readonly fresh: boolean;
 	readonly noDefaultFeeds: boolean;
+	readonly stream: boolean;
+	readonly summaryEnabled: boolean;
 	readonly interests: readonly string[];
 	readonly feeds: readonly string[];
 	readonly autonomousOnlyMin: number | null;
@@ -57,6 +61,8 @@ Options:
   --speak-interval <sec>    自発発話の最短間隔秒（既定: 25）
   --step-delay <ms>         Driveステップ間の待ちms（既定: 8000）
   --model <name>            使用モデル（既定: gpt-6-luna）
+  --no-summary              進捗と回答を逐次表示し、思考要約を省く
+  --no-stream               進捗と逐次表示を省き、回答をまとめて表示
   --quiet-drive             Driveの途中経過表示を隠す
   --autonomous-only <min>   対話せず自律実行を N 分間だけ回して終了する
   --help                    このヘルプを表示
@@ -88,6 +94,8 @@ function parseArgs(argv: readonly string[]): CliOptions {
 	let help = false;
 	let fresh = false;
 	let noDefaultFeeds = false;
+	let stream = true;
+	let summaryEnabled = true;
 	let maxUsd: number | undefined;
 	let speakIntervalSec: number | undefined;
 	let stepDelayMs: number | undefined;
@@ -109,6 +117,8 @@ function parseArgs(argv: readonly string[]): CliOptions {
 		if (arg === "--help" || arg === "-h") help = true;
 		else if (arg === "--fresh") fresh = true;
 		else if (arg === "--no-default-feeds") noDefaultFeeds = true;
+		else if (arg === "--no-summary") summaryEnabled = false;
+		else if (arg === "--no-stream") stream = false;
 		else if (arg === "--quiet-drive") quietDrive = true;
 		else if (arg === "--interest") interests.push(value());
 		else if (arg === "--feed") feeds.push(value());
@@ -144,6 +154,8 @@ function parseArgs(argv: readonly string[]): CliOptions {
 		help,
 		fresh,
 		noDefaultFeeds,
+		stream,
+		summaryEnabled,
 		interests,
 		feeds,
 		autonomousOnlyMin,
@@ -158,24 +170,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
 	};
 }
 
-const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
-const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
 const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
-
-function clean(s: string): string {
-	let out = "";
-	for (const ch of s) {
-		const code = ch.codePointAt(0) ?? 0;
-		if (
-			code === 9 ||
-			code === 10 ||
-			(code >= 32 && code !== 127 && code !== 0x9b)
-		) {
-			out += ch;
-		}
-	}
-	return out;
-}
 
 function localTime(ms: number): string {
 	return new Date(ms).toLocaleString("ja-JP", {
@@ -306,6 +301,7 @@ async function main() {
 
 	const luna = createLunaClient({
 		model: opts.config.model,
+		summaryEnabled: opts.summaryEnabled,
 		store,
 		maxUsd: opts.config.maxUsd,
 		today: () => localTime(Date.now()),
@@ -315,18 +311,28 @@ async function main() {
 		process.stdout.write(`${line}\n`);
 	};
 
+	const output = opts.stream ? createTurnOutput(process.stdout) : null;
+	const pendingLines: string[] = [];
 	const runtime = createPersonRuntime({
 		store,
 		sandbox,
 		luna,
 		config: opts.config,
+		...(output ? { onProgress: output.progress } : {}),
 		emit: (ev) => {
+			if (output && ev.type === "user_turn_start") return output.begin();
+			if (output && ev.type === "user_turn_end") return output.finish(ev.reply);
 			const line = formatEvent(ev, opts.config.quietDrive);
-			if (line) writeLine(line);
+			if (!line) return;
+			if (output?.active) {
+				if (ev.type === "executive_tool") output.line(line);
+				else pendingLines.push(line);
+			} else writeLine(line);
 		},
 	});
 
 	const shutdown = async () => {
+		output?.finish();
 		writeLine(dim("\n停止中..."));
 		await runtime.stop();
 	};
@@ -363,12 +369,40 @@ async function main() {
 		return;
 	}
 
+	// Keep readline accepting type-ahead and Ctrl+C, but let it redraw
+	// pending input at the next prompt instead of inside the answer.
+	let awaitingInput = false;
+	const echo: Buffer[] = [];
+	const editor =
+		output && process.stdout.isTTY
+			? new Writable({
+					write(chunk, _encoding, done) {
+						if (output.active) echo.push(chunk);
+						else process.stdout.write(chunk);
+						done();
+					},
+				})
+			: process.stdout;
+	if (editor !== process.stdout)
+		Object.defineProperty(editor, "columns", {
+			get: () => process.stdout.columns,
+		});
 	const rl = createInterface({
 		input: process.stdin,
-		output: process.stdout,
+		output: editor,
+		terminal: !!process.stdout.isTTY,
 		prompt: "you> ",
 	});
-	writeLine = (line: string) => printAbove(rl, process.stdout, line);
+	writeLine = (line: string) => {
+		if (awaitingInput) printAbove(rl, process.stdout, line);
+		else process.stdout.write(line + "\n");
+	};
+	const prompt = () => {
+		awaitingInput = true;
+		rl.prompt(true);
+		// Bun's prompt(true) preserves the cursor but does not echo the input.
+		for (const chunk of echo.splice(0)) process.stdout.write(chunk);
+	};
 
 	if (process.stdin.isTTY) {
 		emitKeypressEvents(process.stdin, rl);
@@ -377,6 +411,7 @@ async function main() {
 			runtime.setUserTyping(true);
 			if (typingTimer) clearTimeout(typingTimer);
 			typingTimer = setTimeout(() => runtime.setUserTyping(false), 3_000);
+			typingTimer.unref();
 		});
 	}
 
@@ -690,12 +725,13 @@ async function main() {
 	};
 
 	runtime.start();
-	rl.prompt();
+	prompt();
 
 	let closing = false;
 	const closeAll = async () => {
 		if (closing) return;
 		closing = true;
+		awaitingInput = false;
 		rl.close();
 		await shutdown();
 		const u = store.usageSummary();
@@ -704,6 +740,9 @@ async function main() {
 		);
 	};
 
+	rl.once("SIGINT", () => {
+		void closeAll();
+	});
 	process.once("SIGINT", () => {
 		void closeAll();
 	});
@@ -712,10 +751,11 @@ async function main() {
 	});
 
 	for await (const line of rl) {
+		awaitingInput = false;
 		const trimmed = line.trim();
 		runtime.setUserTyping(false);
 		if (!trimmed) {
-			rl.prompt();
+			prompt();
 			continue;
 		}
 		if (trimmed.startsWith("/")) {
@@ -724,16 +764,22 @@ async function main() {
 				await closeAll();
 				return;
 			}
-			rl.prompt();
+			prompt();
 			continue;
 		}
 		try {
 			await runtime.submitUserMessage(trimmed);
 		} catch (error) {
+			output?.finish();
+			if (closing) return;
 			const msg = error instanceof Error ? error.message : String(error);
-			writeLine(yellow(`[error] ${clean(msg)}`));
+			process.stdout.write(yellow(`[error] ${clean(msg)}`) + "\n");
+		} finally {
+			output?.finish();
+			for (const pending of pendingLines.splice(0))
+				process.stdout.write(pending + "\n");
 		}
-		rl.prompt();
+		if (!closing) prompt();
 	}
 	await closeAll();
 }

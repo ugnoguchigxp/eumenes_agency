@@ -1,9 +1,16 @@
+import type { ProgressSink } from "./stream.ts";
 import type { ResponseInputItem } from "openai/resources/responses/responses";
 import { permit } from "./approval.ts";
 import { currentFinding, deliver } from "./delivery.ts";
 import type { LunaClient } from "./luna.ts";
 import type { Sandbox } from "./sandbox.ts";
-import { readyNow, createSearchBudget, gap, useSources } from "./turn.ts";
+import {
+	readyNow,
+	isFindingShare,
+	createSearchBudget,
+	externalSourceOptions,
+	useSources,
+} from "./turn.ts";
 import { textSimilarity } from "./search.ts";
 import { checkWikiWriteGuard, type PersonStore } from "./store.ts";
 import {
@@ -26,12 +33,13 @@ import { fetchPublicUrl, type FetchLike } from "./web.ts";
 const executiveTools: readonly ToolSpec[] = [
 	{
 		name: "web_search",
-		description: "ユーザーの質問や依頼に答えるため Web 検索を行う。",
+		description:
+			"ユーザーの質問や依頼に答えるため Web検索を行う。現在の日程・状況を確かめるときや、手元の情報を一次資料で照合するときにも使う。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
 			required: ["query"],
-			properties: { query: { type: "string" }, gap },
+			properties: { query: { type: "string" }, ...externalSourceOptions },
 		},
 	},
 	{
@@ -41,7 +49,7 @@ const executiveTools: readonly ToolSpec[] = [
 			type: "object",
 			additionalProperties: false,
 			required: ["url"],
-			properties: { url: { type: "string" }, gap },
+			properties: { url: { type: "string" }, ...externalSourceOptions },
 		},
 	},
 	{
@@ -377,6 +385,7 @@ export function createExecutiveEngine(input: {
 	readonly luna: LunaClient;
 	readonly config: PersonConfig;
 	readonly emit: (event: DriveEvent) => void;
+	readonly onProgress?: ProgressSink;
 	readonly getDriveStatus: () => DriveStatus;
 	readonly setQuiet: (minutes: number, untilReturn?: boolean) => void;
 	readonly approveDevelopment: (
@@ -576,7 +585,7 @@ export function createExecutiveEngine(input: {
 					),
 				),
 				useSources,
-				"1ターンで必要な操作を行い、分かったことを答える。matchedKnowledge に本文の必要な箇所があれば wiki_read は不要。追加の確認は結論が変わるときに限る。資料に既存の結論があれば現在の質問に関係する範囲で使い、過去の調査と今回の確認を区別する。",
+				"1ターンで必要な操作を行い、分かったことを答える。matchedKnowledge に本文の必要な箇所があれば wiki_read は不要。過去の調査で分かったことと、今回確認したことを区別する。",
 				follow?.instructions,
 			]
 				.filter(Boolean)
@@ -586,19 +595,22 @@ export function createExecutiveEngine(input: {
 			let report: AskDraft | undefined;
 			let resolution: ChatTurn["resolution"];
 			let forgot = false;
-			const budget = createSearchBudget(
-				sandboxFiles.length > 0 || matchedKnowledge.length > 0,
-				Infinity,
-			);
+			const budget = createSearchBudget({
+				hasLocalEvidence: matchedKnowledge.length > 0,
+			});
 
 			for (let round = 0; round < 5; round++) {
 				signal.throwIfAborted();
+				input.onProgress?.({ kind: "thinking" });
 				const turn = await input.luna.completeTools(
 					{
 						layer: "executive",
 						effort: input.config.executiveEffort,
 						instructions,
 						...(follow ? { replySchema: follow.schema } : {}),
+						...(input.onProgress
+							? { onProgress: input.onProgress, holdReport: reports.length > 0 }
+							: {}),
 						input: conversation,
 						tools: round === 4 ? [] : tools,
 						maxOutputTokens: 1_500,
@@ -628,6 +640,7 @@ export function createExecutiveEngine(input: {
 							throw new Error(
 								refusal + "。手元の結果を使い、不足がなければ回答する。",
 							);
+						input.onProgress?.({ kind: "tool", name: call.name });
 						switch (call.name) {
 							case "web_search": {
 								const query = String(args["query"] ?? "").trim();
@@ -928,34 +941,6 @@ export function createExecutiveEngine(input: {
 					droppedIds: [],
 				};
 			}
-			const lastSpoke = Math.max(
-				gate.lastProactiveAt ?? -Infinity,
-				gate.lastAgentSpokeAt ?? -Infinity,
-			);
-			const baseMs = input.config.speakIntervalSec * 1000;
-			let requiredWaitMs = 0;
-			if (baseMs > 0) {
-				const readingWaitMs = Math.min(
-					45_000,
-					Math.round((gate.lastAgentTextLength ?? 0) * 55),
-				);
-				requiredWaitMs =
-					gate.unansweredProactive === 0
-						? Math.max(baseMs, readingWaitMs)
-						: Math.max(
-								baseMs * 4 ** gate.unansweredProactive,
-								120_000 * gate.unansweredProactive,
-							);
-			}
-			if (Number.isFinite(lastSpoke) && t - lastSpoke < requiredWaitMs) {
-				return {
-					status: "held",
-					id: null,
-					reason: "cooldown",
-					codeGate: true,
-					droppedIds: [],
-				};
-			}
 			if (gate.unansweredProactive >= input.config.maxUnanswered) {
 				return {
 					status: "held",
@@ -965,8 +950,44 @@ export function createExecutiveEngine(input: {
 					droppedIds: [],
 				};
 			}
-
-			const waiting = input.store.openQuestion() !== null;
+			const lastSpoke = Math.max(
+				gate.lastProactiveAt ?? -Infinity,
+				gate.lastAgentSpokeAt ?? -Infinity,
+			);
+			const baseMs = input.config.speakIntervalSec * 1000;
+			const question = input.store.openQuestion();
+			const waiting = question !== null;
+			const readingMs = Math.min(
+				45_000,
+				Math.round((gate.lastAgentTextLength ?? 0) * 55),
+			);
+			const normalWait = baseMs > 0 ? Math.max(baseMs, readingMs) : 0;
+			const elapsed = t - lastSpoke;
+			const backoff =
+				baseMs > 0 && gate.unansweredProactive > 0
+					? Math.max(
+							baseMs * 4 ** gate.unansweredProactive,
+							120_000 * gate.unansweredProactive,
+						)
+					: 0;
+			// An unanswered question slows further prompts. During that extra
+			// wait only consider completed notes, never permission requests.
+			const findingsOnly = elapsed < backoff;
+			if (
+				elapsed < normalWait ||
+				(findingsOnly &&
+					(question?.purpose !== "question" ||
+						gate.unansweredProactive !== 1 ||
+						!drafts.some(isFindingShare)))
+			) {
+				return {
+					status: "held",
+					id: null,
+					reason: "cooldown",
+					codeGate: true,
+					droppedIds: [],
+				};
+			}
 			const recent = input.store.recentChat(12);
 			const userTurns = recent.filter((m) => m.role === "user");
 			const droppedIds: DroppedAsk[] = [];
@@ -976,6 +997,7 @@ export function createExecutiveEngine(input: {
 			}[] = [];
 
 			for (const draft of drafts) {
+				if (findingsOnly && !isFindingShare(draft)) continue;
 				const proposal = draft.proposalId
 					? input.store.getDevProposal(draft.proposalId)
 					: null;
@@ -1057,7 +1079,16 @@ export function createExecutiveEngine(input: {
 					droppedIds,
 				};
 			}
-			const candidates = eligible.slice(0, 5);
+			// A newer question must not displace a completed investigation.
+			// Unoffered drafts stay in the queue and cannot appear in dropIds.
+			const hasFinding = eligible.some(({ draft }) => isFindingShare(draft));
+			const candidates = (
+				hasFinding
+					? eligible.filter(
+							({ draft }) => draft.report || isFindingShare(draft),
+						)
+					: eligible
+			).slice(0, 5);
 			const lastChat = recent.at(-1);
 			const lastUser = [...recent].reverse().find((m) => m.role === "user");
 			const secSinceLastChat = lastChat
@@ -1078,6 +1109,11 @@ export function createExecutiveEngine(input: {
 						"- purpose は実際の文の役割。返答を求めるなら question、求めないなら share。開発許可は proposal のある候補だけで permission。report は報告候補だけに使い、本文は保存済みのまま渡します。",
 						...(waiting
 							? ["既に一問が返事待ち。質問を重ねず、共有か報告だけを行います。"]
+							: []),
+						...(hasFinding
+							? [
+									"調査が完了した共有候補があります。会話に関係する発見は、結論と根拠・留保を短くそのまま相手に伝える。メモを作ったという予告で止めず、新しい質問を付けず purpose は share にする。約束済みの報告は report のまま扱う。既に伝えた内容や無関係になった内容は見送る。",
+								]
 							: []),
 						"- candidates は報告を優先し新しい順です。今の文脈や userMemories に最も合い、会話が前に進む1件を selectedId に選び、decision は原則 speak にします。",
 						"- 挨拶や受け身の締めの文（「今日は何を話しましょうか？」等）は重複に数えません。",
@@ -1165,13 +1201,16 @@ export function createExecutiveEngine(input: {
 						: chosen.kind === "share"
 							? "share"
 							: "question");
-			const utterance = chosen.report ? chosen.text : out.utterance?.trim();
+			const utterance = chosen.report
+				? chosen.text
+				: out.utterance?.trim() || (isFindingShare(chosen) ? chosen.text : "");
 			if (
 				out.decision === "speak" &&
 				(out.purpose === null ||
 					(out.selectedId !== null && !validCandidateIds.has(out.selectedId)) ||
 					(purpose === "permission") !== Boolean(chosen.proposalId) ||
 					(purpose === "report") !== Boolean(chosen.report) ||
+					(isFindingShare(chosen) && purpose !== "share") ||
 					(waiting && (purpose === "permission" || purpose === "question")))
 			)
 				return {

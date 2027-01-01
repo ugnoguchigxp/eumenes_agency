@@ -1,5 +1,6 @@
 import { interestContext } from "./interests.ts";
 import { authorized } from "../approval.ts";
+import { isFindingShare } from "../turn.ts";
 import type { LunaClient } from "../luna.ts";
 import type { PersonStore } from "../store.ts";
 import {
@@ -108,11 +109,15 @@ export async function runThinkPhase(input: {
 				"手元の表・資料から分かることは、許可や基準を尋ねる前に knowledge で実際に読んで比較する。読み取りに許可は不要。既知の結論を再調査するのは、新しい情報や疑問があるときだけ。",
 				"単純な話しかけは ask と同時に speech にそのまま届ける自然な一言を作る。question は相手の話を一歩広げる具体的な一問、share は返答不要。好みを勝手に決めたり、選択肢を押し付けたり、断られた話題を持ち出したりしない。文脈にある根拠のIDだけを refs に入れる。相手の関心・直前の会話・返事待ちを考慮し、過去の発話を繰り返さない。",
 				"開発・許可・提案・正式報告・慎重な判断を要する内容を speech に入れない。複雑な ask と ask 以外では speech は null。",
-				...(input.askPressure
+				...(openAsks.some(isFindingShare)
 					? [
-							"直近の問いかけはまだ進展していない。新しい材料がなければ問い直さず、具体的な調査、興味の更新、承認済みの作業、または休憩を選ぶ。",
+							"調査メモの共有はすでに発話待ち。新たな ask は不要。別の具体的な作業か休憩を選ぶ。",
 						]
-					: []),
+					: input.askPressure
+						? [
+								"直近の問いかけはまだ進展していない。新しい材料がなければ問い直さず、具体的な調査、興味の更新、承認済みの作業、または休憩を選ぶ。",
+							]
+						: []),
 				"- curiosity / knowledge / ask / dev / rest のバランスを保ちます。knowledge が全体の4〜5割を超えないよう、調べっぱなしにせず評価・問い立て・共有・休憩を混ぜます。",
 				"- 新しい調査や会話がないまま curiosity を連続で回しません。ユーザーが新しく挙げたプロジェクトや話題にまだ専用 Wiki ノートがない場合は、knowledge で簡潔な独立ノートを残すのを優先します。",
 				"- knowledgeUnknowns.untriaged（読んで新しく登録された未知）があるときは、まず curiosity を選んで pursue（深掘り）か dismiss（取るに足りないので閉じて別の話題へ移る）かを評価します。",
@@ -128,7 +133,7 @@ export async function runThinkPhase(input: {
 				"- openKnowledgeQuestions（Wiki に残っている未解決の疑問）があれば、knowledge の具体的な宿題として扱います。",
 				"- nextAction の選択肢:",
 				"  - curiosity: user / self / bridge（両方の交差点）の記憶やニュースから新しい興味を見つけ・解釈し、興味ツリーを更新する",
-				"  - knowledge: まず手元の資料や既存の調査記録を読み、不足分だけ外部照合し、発見を記録する（コード実行は不可）",
+				"  - knowledge: 関連する資料や既存の調査記録を読み、外部情報が役立つ問いは Web検索や公開資料の確認で掘り下げ、発見を記録する（コード実行は不可）",
 				"  - ask: ユーザーをもっと知るための質問・先回りのリクエスト案・面白い発見・開発提案（propose_development）を事前作成する",
 				"  - dev: approved の開発提案がある場合のみ、サンドボックスで実装・実行する（approved が0件のときは選んでも ask に戻されます）",
 				"  - rest: 今は十分な整理ができたので一休みする",
