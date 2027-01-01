@@ -1,3 +1,5 @@
+import type { ReportRef } from "../../src/contracts/ports.ts";
+import type { DevelopmentReport } from "../../src/agenda/contracts.ts";
 import { z } from "zod";
 import type { ReasoningEffort } from "openai/resources/shared";
 
@@ -46,6 +48,7 @@ export interface MemoryEntry {
 	readonly origin: Origin;
 	readonly text: string;
 	readonly key?: string;
+	readonly wiki?: { readonly id: string; readonly revision: string };
 	readonly supersededBy?: string;
 	readonly tags: readonly string[];
 	readonly refs: readonly string[];
@@ -100,7 +103,33 @@ export interface InterestNode {
 	readonly notes: readonly string[];
 }
 
+export interface Research {
+	readonly id: string;
+	readonly goal: string;
+	readonly userTurnId?: string;
+	readonly waitUntil?: number;
+	readonly next?: string;
+	readonly evidence?: readonly GatheredEvidence[];
+}
+
+export interface GatheredEvidence {
+	readonly tool: string;
+	readonly summary: string;
+	readonly snippet: string;
+	readonly sources?: readonly string[];
+}
+
+export interface Finding {
+	readonly id: string;
+	readonly revision: string;
+	readonly title: string;
+	readonly summary: string;
+	readonly change: string;
+	readonly refs: readonly string[];
+}
+
 export interface WikiMeta {
+	readonly revision?: string;
 	readonly id: string;
 	readonly title: string;
 	readonly tags: readonly string[];
@@ -144,7 +173,25 @@ export const devProposalStatuses = [
 ] as const;
 export type DevProposalStatus = (typeof devProposalStatuses)[number];
 
+export interface Approval {
+	readonly source: "command" | "message";
+	readonly sourceId: string;
+	readonly proposalId: string;
+	readonly scope: string;
+	readonly workspace: string;
+	readonly expiresAt: number;
+}
+
 export interface DevProposal {
+	readonly approval?: Approval;
+	readonly operations?: readonly {
+		readonly action: "write" | "run";
+		readonly path: string;
+	}[];
+	readonly result?: {
+		readonly revision: string;
+		readonly development: DevelopmentReport;
+	};
 	readonly id: string;
 	readonly title: string;
 	readonly goal: string;
@@ -170,12 +217,26 @@ export interface AskDraft {
 	readonly refs: readonly string[];
 	readonly interestId: string | null;
 	readonly proposalId?: string;
-	readonly status: "draft" | "spoken" | "dropped";
+	readonly finding?: Finding;
+	readonly report?: ReportRef;
+	readonly request?: Pick<Research, "id" | "goal" | "userTurnId">;
+	readonly status: "draft" | "sending" | "spoken" | "dropped";
 	readonly holds?: number;
 	readonly decisionReason?: string;
 }
 
+export type SpeechPurpose = "question" | "permission" | "share" | "report";
+
 export interface ChatTurn {
+	readonly askId?: string;
+	readonly purpose?: SpeechPurpose;
+	readonly proposalId?: string;
+	readonly report?: ReportRef;
+	readonly resolution?: {
+		readonly questionTurnId: string;
+		readonly replyTurnId: string;
+		readonly status: "answered" | "deferred" | "declined";
+	};
 	readonly id: string;
 	readonly role: "user" | "assistant" | "proactive";
 	readonly text: string;
@@ -410,6 +471,16 @@ export type MemoryConsolidationOutput = z.infer<
 >;
 
 export const thinkDecisionSchema = z.strictObject({
+	// Existing saved decisions without speech continue down the specialist path.
+	speech: z
+		.strictObject({
+			kind: z.enum(["question", "share"]),
+			topic: z.string().trim().min(1).max(100),
+			text: z.string().trim().min(1).max(240),
+			refs: z.array(z.string().min(1).max(160)).max(4),
+		})
+		.nullable()
+		.default(null),
 	thought: z.string().min(1).max(500),
 	userFocus: z.string().max(300),
 	nextAction: z.enum(["curiosity", "knowledge", "ask", "dev", "rest"]),
@@ -461,6 +532,50 @@ export const curiosityOutputSchema = z.strictObject({
 });
 export type CuriosityOutput = z.infer<typeof curiosityOutputSchema>;
 
+export const knowledgeEditorialSchema = z.strictObject({
+	reflection: z.string().min(1).max(400),
+	decision: z.enum(["new_note", "update_existing", "skip"]),
+	reason: z.string().min(1).max(300),
+	targetWikiId: z.string().nullable(),
+	newTopicId: z.string().nullable(),
+	newTitle: z.string().nullable(),
+	relatedWikiIds: z.array(z.string().min(1).max(80)).max(5),
+	whatToInclude: z.array(z.string().min(1).max(160)).max(5),
+	whatToOmit: z.array(z.string().min(1).max(160)).max(4),
+	newUnknowns: z
+		.array(
+			z.strictObject({
+				topic: z.string().min(1).max(100),
+				question: z.string().min(1).max(240),
+				why: z.string().min(1).max(220),
+				sourceRef: z.string().nullable(),
+			}),
+		)
+		.max(3),
+	resolvedUnknownIds: z.array(z.string().min(1)).max(4),
+	dismissedUnknowns: z
+		.array(
+			z.strictObject({
+				id: z.string().min(1),
+				reason: z.string().min(1).max(200),
+			}),
+		)
+		.max(4),
+});
+export type KnowledgeEditorialOutput = z.infer<typeof knowledgeEditorialSchema>;
+
+export const knowledgeNoteDraftSchema = z.strictObject({
+	title: z.string().min(1).max(120),
+	summary: z.string().min(1).max(220),
+	body: z.string().min(1).max(3_500),
+	tags: z.array(z.string().min(1).max(40)).max(8),
+	origins: z.array(z.enum(origins)).min(1).max(5),
+	refs: z.array(z.string().min(1).max(200)).max(12),
+	openQuestions: z.array(z.string().min(1).max(200)).max(5),
+	append: z.boolean(),
+});
+export type KnowledgeNoteDraftOutput = z.infer<typeof knowledgeNoteDraftSchema>;
+
 export const askDraftOutputSchema = z.strictObject({
 	reason: z.string().max(300),
 	drafts: z
@@ -480,12 +595,22 @@ export const askDraftOutputSchema = z.strictObject({
 			title: z.string().min(1).max(120),
 			goal: z.string().min(1).max(300),
 			plan: z.string().min(1).max(600),
+			operations: z
+				.array(
+					z.strictObject({
+						action: z.enum(["write", "run"]),
+						path: z.string().min(1).max(160),
+					}),
+				)
+				.min(1)
+				.max(12),
 		})
 		.nullable(),
 });
 export type AskDraftOutput = z.infer<typeof askDraftOutputSchema>;
 
 export const askGateSchema = z.strictObject({
+	purpose: z.enum(["question", "permission", "share", "report"]).nullable(),
 	decision: z.enum(["speak", "hold", "drop"]),
 	selectedId: z.string().nullable(),
 	utterance: z.string().nullable(),
@@ -500,20 +625,6 @@ export const shareGateSchema = z.strictObject({
 	reason: z.string(),
 });
 export type ShareGateOutput = z.infer<typeof shareGateSchema>;
-
-export const userMemoryExtractSchema = z.strictObject({
-	items: z
-		.array(
-			z.strictObject({
-				text: z.string().min(1).max(300),
-				replaceId: z.string().nullable(),
-				tags: z.array(z.string().min(1).max(40)).max(5),
-			}),
-		)
-		.max(4),
-	resolvedUnknownIds: z.array(z.string().min(1)).max(5),
-});
-export type UserMemoryExtract = z.infer<typeof userMemoryExtractSchema>;
 
 export interface DriveStatus {
 	readonly running: boolean;

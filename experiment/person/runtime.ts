@@ -1,3 +1,5 @@
+import { scopeOf } from "./approval.ts";
+import { deliver } from "./delivery.ts";
 import { createDriveEngine, type DriveEngine } from "./drive.ts";
 import { createExecutiveEngine, type ExecutiveEngine } from "./executive.ts";
 import { BudgetExceededError, type LunaClient } from "./luna.ts";
@@ -71,15 +73,25 @@ export function createPersonRuntime(input: {
 	let running = false;
 	let paused = false;
 	let quietUntil: number | null = null;
+	let untilReturn = false;
+	let speechEpoch = 0;
 	let userTyping = false;
 	let foregroundBusy = false;
-	const lastAgentMsg = [...input.store.recentChat(8)]
+	const history = input.store.recentChat(
+		Math.max(8, input.config.maxUnanswered + 1),
+	);
+	const lastAgentMsg = [...history]
 		.reverse()
 		.find((m) => m.role === "assistant" || m.role === "proactive");
-	let lastProactiveAt: number | null = null;
+	let lastProactiveAt: number | null =
+		[...history].reverse().find((m) => m.role === "proactive")?.at ?? null;
 	let lastReplyAt: number | null = lastAgentMsg?.at ?? null;
 	let lastAgentTextLength = lastAgentMsg?.text.length ?? 0;
 	let unansweredProactive = 0;
+	for (const m of history) {
+		if (m.role === "user") unansweredProactive = 0;
+		if (m.role === "proactive") unansweredProactive++;
+	}
 	let lastFeedPollAt = 0;
 	let driveRunning = false;
 	let speechBusy = false;
@@ -153,7 +165,9 @@ export function createPersonRuntime(input: {
 		});
 	};
 
-	const setQuiet = (minutes: number) => {
+	const setQuiet = (minutes: number, away = false) => {
+		speechEpoch++;
+		untilReturn = away && minutes > 0;
 		quietUntil = minutes <= 0 ? null : now() + minutes * 60_000;
 		emit({ type: "quiet_changed", at: now(), until: quietUntil });
 	};
@@ -169,10 +183,33 @@ export function createPersonRuntime(input: {
 	const approveDevelopment = (
 		id: string,
 		reason?: string,
+		sourceId?: string,
 	): DevProposal | null => {
 		const proposal = input.store.getDevProposal(id);
-		if (!proposal || proposal.status !== "pending") return null;
+		if (
+			!proposal ||
+			proposal.status === "rejected" ||
+			proposal.status === "completed" ||
+			(proposal.status === "approved" &&
+				proposal.approval &&
+				proposal.approval.expiresAt > now())
+		)
+			return null;
+		if (
+			sourceId &&
+			(input.store.latestUserId() !== sourceId ||
+				input.store.openQuestion()?.proposalId !== id)
+		)
+			return null;
 		const updated = input.store.setDevProposalStatus(id, "approved", {
+			approval: {
+				source: sourceId ? "message" : "command",
+				sourceId: sourceId ?? crypto.randomUUID(),
+				proposalId: id,
+				workspace: input.sandbox.dir,
+				scope: scopeOf(proposal),
+				expiresAt: now() + 24 * 60 * 60_000,
+			},
 			...(reason !== undefined ? { decisionReason: reason } : {}),
 			at: now(),
 		});
@@ -242,8 +279,16 @@ export function createPersonRuntime(input: {
 			emit(ev);
 		},
 		onAskCreated: wakeSpeech,
-		shouldDraftAsk: () =>
-			unansweredProactive === 0 && input.store.draftAsks().length < 2,
+		shouldDraftAsk: () => {
+			if (unansweredProactive >= input.config.maxUnanswered) return false;
+			const waiting = input.store.openQuestion() !== null;
+			return (
+				input.store
+					.draftAsks()
+					.filter((a) => !a.report && (!waiting || a.kind === "share")).length <
+				2
+			);
+		},
 		getUnansweredProactive: () => unansweredProactive,
 		...(input.fetcher ? { fetcher: input.fetcher } : {}),
 		now,
@@ -295,7 +340,13 @@ export function createPersonRuntime(input: {
 	const tryFlushOneAsk = async (signal: AbortSignal) => {
 		if (speechBusy) return;
 		const drafts = input.store.draftAsks();
-		if (drafts.length === 0) return;
+		if (
+			drafts.length === 0 ||
+			(drafts.every((d) => d.kind !== "share") && input.store.openQuestion())
+		)
+			return;
+		const epoch = speechEpoch,
+			revision = input.store.speechRevision;
 		speechBusy = true;
 		try {
 			const lastAgentSpokeAt = Math.max(
@@ -318,6 +369,18 @@ export function createPersonRuntime(input: {
 				signal,
 			);
 			const t = now();
+			// Applies equally to dropIds, hold counts and speech. A foreground
+			// turn can finish entirely while the gate request is in flight.
+			if (
+				signal.aborted ||
+				epoch !== speechEpoch ||
+				revision !== input.store.speechRevision ||
+				foregroundBusy ||
+				userTyping ||
+				paused ||
+				(quietUntil !== null && t < quietUntil)
+			)
+				return;
 			for (const dropped of evaluation.droppedIds) {
 				input.store.setAskStatus(dropped.id, "dropped", dropped.reason, t);
 				emit({
@@ -328,41 +391,32 @@ export function createPersonRuntime(input: {
 				});
 			}
 			if (evaluation.status === "spoken") {
-				if (
-					signal.aborted ||
-					foregroundBusy ||
-					userTyping ||
-					paused ||
-					(quietUntil !== null && t < quietUntil)
-				) {
-					emit({
-						type: "ask_held",
-						at: t,
-						id: evaluation.id,
-						reason: "user_busy",
-					});
-					return;
-				}
 				const target = drafts.find((d) => d.id === evaluation.id);
-				input.store.setAskStatus(evaluation.id, "spoken", evaluation.reason, t);
-				input.store.appendChat({
-					role: "proactive",
-					text: evaluation.utterance,
-					at: t,
-					refs: target?.refs ?? [],
-				});
+				if (!target || speechEpoch !== epoch) return;
+				deliver(
+					input.store,
+					target,
+					{
+						role: "proactive",
+						text: evaluation.utterance,
+						at: t,
+						refs: target.refs,
+						purpose: evaluation.purpose,
+					},
+					() =>
+						emit({
+							type: "ask_spoken",
+							at: t,
+							id: target.id,
+							kind: target.kind,
+							utterance: evaluation.utterance,
+							reason: evaluation.reason,
+						}),
+				);
 				lastProactiveAt = t;
 				lastReplyAt = t;
 				lastAgentTextLength = evaluation.utterance.length;
 				unansweredProactive++;
-				emit({
-					type: "ask_spoken",
-					at: t,
-					id: evaluation.id,
-					kind: target?.kind ?? "share",
-					utterance: evaluation.utterance,
-					reason: evaluation.reason,
-				});
 			} else if (evaluation.status === "held") {
 				if (!evaluation.codeGate && evaluation.id) {
 					input.store.incrementAskHold(evaluation.id, evaluation.reason, t);
@@ -478,8 +532,10 @@ export function createPersonRuntime(input: {
 	};
 
 	const submitUserMessage = (text: string): Promise<string> => {
+		speechEpoch++;
 		const runTurn = async (): Promise<string> => {
 			foregroundBusy = true;
+			const resumeMemory = drive.memory.cancel();
 			driveAbort?.abort();
 			wakeLoop();
 			// Give the aborted Drive step a brief yield to release cleanly.
@@ -490,9 +546,21 @@ export function createPersonRuntime(input: {
 				lastReplyAt = now();
 				lastAgentTextLength = res.reply.length;
 				unansweredProactive = 0;
-				if (!res.quietChanged && quietUntil !== null && now() < quietUntil) {
+				if (
+					untilReturn &&
+					!res.quietChanged &&
+					quietUntil !== null &&
+					now() < quietUntil
+				) {
 					setQuiet(0);
 				}
+				if (
+					!paused &&
+					(resumeMemory ||
+						text.trim().length >= 4 ||
+						input.store.recentChat(1)[0]?.resolution?.status === "answered")
+				)
+					drive.memory.afterReply();
 				return res.reply;
 			} finally {
 				foregroundBusy = false;
@@ -520,6 +588,7 @@ export function createPersonRuntime(input: {
 		},
 
 		async stop() {
+			drive.memory.cancel();
 			if (!running) return;
 			running = false;
 			lifeAbort?.abort();
@@ -531,6 +600,7 @@ export function createPersonRuntime(input: {
 				speechLoopPromise?.catch(() => undefined),
 			]);
 			await foregroundChain.catch(() => undefined);
+			drive.memory.cancel();
 			loopPromise = null;
 			speechLoopPromise = null;
 			lifeAbort = null;
@@ -538,7 +608,9 @@ export function createPersonRuntime(input: {
 		},
 
 		pause() {
+			speechEpoch++;
 			paused = true;
+			drive.memory.cancel();
 			driveAbort?.abort();
 			wakeLoop();
 			wakeSpeech();
@@ -557,6 +629,7 @@ export function createPersonRuntime(input: {
 		rejectDevelopment,
 
 		setUserTyping(typing) {
+			if (userTyping !== typing) speechEpoch++;
 			userTyping = typing;
 		},
 

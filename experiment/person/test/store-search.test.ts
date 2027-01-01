@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rankByRelevance, textSimilarity } from "../search.ts";
-import { createPersonStore, resetPersonData } from "../store.ts";
+import {
+	checkWikiWriteGuard,
+	createPersonStore,
+	resetPersonData,
+} from "../store.ts";
 
 function withTempDir(fn: (dir: string) => void) {
 	const dir = mkdtempSync(join(tmpdir(), "person-store-test-"));
@@ -506,5 +510,240 @@ describe("store", () => {
 			);
 			expect(store.listKnowledgeUnknowns(["open", "pursue"])).toHaveLength(19);
 		});
+	});
+
+	test("interest tree archives oldest active node beyond 14 while keeping seeds and deduplicating paraphrases", () => {
+		withTempDir((dir) => {
+			const store = createPersonStore(dir);
+			const seed = store.seedInterest(
+				"自律エージェントの長期記憶構造",
+				"種として保持されるべき興味",
+				10,
+			);
+			expect(seed.created).toBe(true);
+
+			// Closer Japanese paraphrase should deduplicate at 0.62 threshold.
+			const dup = store.spawnInterest({
+				topic: "自律エージェントの長期記憶構造について",
+				why: "言い換え重複",
+				derivedFrom: null,
+				at: 20,
+			});
+			expect(dup.created).toBe(false);
+
+			const topics = [
+				"量子誤り訂正符号",
+				"深海熱水噴出孔生態系",
+				"江戸時代の飛脚制度",
+				"鳥類の渡りと地磁気",
+				"格子暗号の鍵サイズ",
+				"麹菌の発酵温度管理",
+				"木造建築の耐震仕口",
+				"船舶バラスト水処理",
+				"昆虫複眼の運動検出",
+				"氷河コアのメタン変動",
+				"弦楽器表板の共鳴",
+				"砂漠の放射冷却集水",
+				"アンティキティラ機械",
+				"菌根菌ネットワーク",
+			];
+			let firstActiveId = "";
+			for (let i = 0; i < topics.length; i++) {
+				const res = store.spawnInterest({
+					topic: topics[i]!,
+					why: `distinct ${i}`,
+					derivedFrom: null,
+					at: 100 + i * 10,
+				});
+				expect(res.created).toBe(true);
+				if (i === 0) firstActiveId = res.node.id;
+			}
+
+			// 1 seed + 13 active + 1 newly added -> oldest non-seed active becomes dormant.
+			const all = store.listInterests();
+			const activeOrSeed = all.filter(
+				(i) => i.status === "seed" || i.status === "active",
+			);
+			expect(activeOrSeed).toHaveLength(14);
+			expect(store.getInterest(seed.node.id)?.status).toBe("seed");
+			expect(store.getInterest(firstActiveId)?.status).toBe("dormant");
+		});
+	});
+
+	test("checkWikiWriteGuard enforces 1-topic-1-note atomic Wiki rules", () => {
+		withTempDir((dir) => {
+			const store = createPersonStore(dir);
+			const baseBody = "自律Agentの先回り行動と抑制をどう評価するか。".repeat(
+				40,
+			);
+			const note = store.writeWiki({
+				id: "proactive-eval",
+				title: "自律Agentのプロアクティブ行動と抑制の評価",
+				body: baseBody,
+				origins: ["web"],
+			});
+
+			// 1. New note is always allowed.
+			expect(
+				checkWikiWriteGuard(null, {
+					title: "別トピック",
+					body: "本文",
+					append: false,
+				}),
+			).toEqual({ ok: true });
+
+			// 2. Same-topic short supplement with generic heading is allowed.
+			expect(
+				checkWikiWriteGuard(note, {
+					title: "自律Agentのプロアクティブ行動と抑制の評価",
+					body: "## 補足\n同じ評価軸についての短い追記。",
+					append: true,
+				}),
+			).toEqual({ ok: true });
+
+			// 3. Same-topic rewrite with related content is allowed.
+			expect(
+				checkWikiWriteGuard(note, {
+					title: "自律Agentのプロアクティブ行動と抑制の評価",
+					body: `${baseBody.slice(0, 500)}\n簡潔なまとめ。`,
+					append: false,
+				}),
+			).toEqual({ ok: true });
+
+			// 4. Different title on existing note is blocked (topic_mismatch).
+			const mismatch = checkWikiWriteGuard(note, {
+				title: "Generative3Dプロジェクト評価",
+				body: "3D制作基盤の評価メモ。",
+				append: false,
+			});
+			expect(mismatch.ok).toBe(false);
+			if (!mismatch.ok) expect(mismatch.reason).toBe("topic_mismatch");
+
+			// 5. Appending a different subtopic heading onto an 800+ char note is blocked.
+			const subtopic = checkWikiWriteGuard(note, {
+				title: "自律Agentのプロアクティブ行動と抑制の評価",
+				body: "## 低リスク通知MRTの設計案\n適格時点と無作為化の設計。",
+				append: true,
+			});
+			expect(subtopic.ok).toBe(false);
+			if (!subtopic.ok)
+				expect(subtopic.reason).toBe("new_subtopic_use_new_note");
+
+			// 6. Appending onto a >= 3,500-char note is blocked.
+			const longNote = store.writeWiki({
+				id: "long-note",
+				title: "自律Agentのプロアクティブ行動と抑制の評価",
+				body: "あ".repeat(3_600),
+				origins: ["web"],
+			});
+			const tooLong = checkWikiWriteGuard(longNote, {
+				title: "自律Agentのプロアクティブ行動と抑制の評価",
+				body: "## 補足\nさらに追記。",
+				append: true,
+			});
+			expect(tooLong.ok).toBe(false);
+			if (!tooLong.ok) expect(tooLong.reason).toBe("wiki_too_long_for_append");
+
+			// 7. Overwriting a >= 1,500-char note with unrelated content is blocked.
+			const largeNote = store.writeWiki({
+				id: "large-note",
+				title: "自律Agentの評価",
+				body: "割り込み復帰ラグとNASA-TLXの計測手法を比較する。".repeat(80),
+				origins: ["web"],
+			});
+			const overwrite = checkWikiWriteGuard(largeNote, {
+				title: "自律Agentの評価",
+				body: "発酵食品における麹菌の温度管理とプロテアーゼ活性について。",
+				append: false,
+			});
+			expect(overwrite.ok).toBe(false);
+			if (!overwrite.ok)
+				expect(overwrite.reason).toBe("different_topic_overwrite");
+		});
+	});
+});
+
+test("Wiki pointers survive restart, stay separate from user beliefs, and follow revisions and forgetting", () => {
+	withTempDir((dir) => {
+		const s = createPersonStore(dir);
+		s.writeWiki({
+			id: "r17",
+			title: "比較表",
+			summary: "前回は半減",
+			body: "本文",
+			lookup: ["つばめ試作"],
+		});
+		const pointer = s.searchMemories("つばめ試作")[0]!;
+		expect(pointer.wiki?.id).toBe("r17");
+		expect(s.searchMemories("つばめ試作", 8, "user")).toEqual([]);
+		expect(s.selfMemories()).toEqual([]);
+		const other = createPersonStore(dir);
+		expect(other.searchMemories("つばめ試作")[0]).toEqual(pointer);
+		const revised = other.writeWiki({
+			id: "r17",
+			title: "比較表",
+			summary: "訂正後は同数",
+			body: "訂正",
+		});
+		expect(
+			other.searchMemories("つばめ試作").map((m) => m.wiki?.revision),
+		).toEqual([revised.revision!]);
+		expect(other.searchMemories("半減")).toEqual([]);
+		const fresh = createPersonStore(dir);
+		expect(fresh.isSuppressed(pointer.id)).toBeTrue();
+		expect(fresh.forgetMemories("同数")).toBe(1);
+		for (const store of [fresh, createPersonStore(dir)]) {
+			expect(store.readWiki("r17")).toBeNull();
+			expect(store.searchMemories("つばめ試作")).toEqual([]);
+			expect(store.listWiki()).toEqual([]);
+		}
+		const later = fresh.writeWiki({
+			id: "r17",
+			title: "比較表",
+			body: "再出発",
+			append: true,
+		});
+		expect(later.body).toBe("再出発");
+		expect(fresh.searchMemories("再出発")[0]?.wiki?.id).toBe("r17");
+	});
+});
+test("Wiki without an index row is searchable and can still be forgotten permanently", () => {
+	withTempDir((dir) => {
+		const s = createPersonStore(dir);
+		s.writeWiki({ id: "legacy", title: "旧記録", body: "古地図" });
+		writeFileSync(join(dir, "memory.jsonl"), "");
+		const warm = createPersonStore(dir);
+		expect(warm.searchMemories("古地図")[0]?.wiki?.id).toBe("legacy");
+		expect(warm.forgetMemories("旧記録")).toBe(1);
+		expect(createPersonStore(dir).searchMemories("古地図")).toEqual([]);
+	});
+});
+test("a forgotten source withdraws a dependent note from both search paths", () => {
+	withTempDir((dir) => {
+		const s = createPersonStore(dir);
+		const source = s.addMemory({ origin: "user", text: "図書館の記録" });
+		s.writeWiki({ id: "x", title: "調査", body: "古地図", refs: [source.id] });
+		expect(s.searchMemories("古地図")).toHaveLength(1);
+		s.forgetMemories(source.id);
+		expect(s.searchWiki("古地図")).toEqual([]);
+		expect(s.listMemories()).toEqual([]);
+		expect(createPersonStore(dir).searchMemories("古地図")).toEqual([]);
+	});
+});
+
+test("correction removes pointers citing the superseded evidence from an already warm index", () => {
+	withTempDir((dir) => {
+		const s = createPersonStore(dir);
+		const source = s.addMemory({ origin: "user", text: "前の観測" });
+		s.writeWiki({ id: "x", title: "調査", body: "古地図", refs: [source.id] });
+		expect(s.listMemories()).toHaveLength(2);
+		s.upsertMemory({
+			origin: "user",
+			replaceId: source.id,
+			text: "訂正した観測",
+		});
+		expect(s.searchMemories("古地図")).toEqual([]);
+		expect(s.recentMemories().map((m) => m.text)).toEqual(["訂正した観測"]);
+		expect(s.listMemories()).toEqual(createPersonStore(dir).listMemories());
 	});
 });

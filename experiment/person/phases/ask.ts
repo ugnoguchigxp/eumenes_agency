@@ -3,6 +3,7 @@ import type { PersonStore } from "../store.ts";
 import {
 	askDraftOutputSchema,
 	type DriveEvent,
+	type Finding,
 	type InterestNode,
 	type PersonConfig,
 } from "../types.ts";
@@ -22,6 +23,7 @@ export async function runAskPhase(input: {
 	readonly luna: LunaClient;
 	readonly config: PersonConfig;
 	readonly goal: string;
+	readonly finding?: Finding;
 	readonly userFocus: string;
 	readonly targetInterest: InterestNode | null;
 	readonly emit: (event: DriveEvent) => void;
@@ -33,8 +35,18 @@ export async function runAskPhase(input: {
 	const userMems = input.store.userMemories(12);
 	const selfMems = input.store.selfMemories(10);
 	const chat = input.store.recentChat(8);
-	const wiki = input.store.listWiki().slice(0, 8);
-	const existingAsks = input.store.listAsks().slice(-12);
+	const wiki = input.finding ? [] : input.store.listWiki().slice(0, 8);
+	const priorResearch = input.finding
+		? []
+		: input.store
+				.searchMemories(input.goal, 5, "self")
+				.filter((m) => m.wiki)
+				.slice(0, 2);
+	const waiting = input.store.openQuestion() !== null;
+	const existingAsks = input.store
+		.listAsks()
+		.filter((a) => !a.report && a.decisionReason !== "source_withdrawn")
+		.slice(-12);
 	const droppedRecentAsks = existingAsks
 		.filter((a) => a.status === "dropped" && a.decisionReason)
 		.slice(-4);
@@ -51,16 +63,24 @@ export async function runAskPhase(input: {
 				"- drafts の kind:",
 				"  - question: 「今日は何を話したいですか？」「何かありますか？」のような漠然とした受け身の問いや、退屈なA/B二択は避け、openUserUnknowns や会話・興味に沿った具体的で答えやすい1つの質問にする",
 				"  - proposal: ユーザーのために先に作っておいた具体的なリクエスト案・次にやってよいかの提案",
-				"  - share: recentWiki に新しい調査結果があれば、ユーザーの研究・関心に結びつけて「これについてどう思いますか？」のように会話が続く自然な一言・問いかけにする（origin に忠実）",
+				"  - share: 調べて分かったことや役立つ点を、返答を求めずに伝える。",
+				...(waiting
+					? [
+							"返事待ちの質問があります。質問や許可依頼は増やさず、共有だけを用意できます。",
+						]
+					: []),
 				"- 裏の思考はユーザーより速く進みがちなので、必ず直近の会話の言葉・関心へ橋渡しする1論点だけに絞り、未導入の専門略語は一言で噛み砕く。",
+				"- まだ接続されていない外部ツールやリポジトリを、すでに実行・連携できる前提で今すぐ始めるよう誘わない。将来の構想・設計案として話すか、今使える範囲（調査・設計・サンドボックス試作）にとどめる。",
+				"- 根拠となった記憶・会話の id は refs に入れる。以前の調査で分かっていることは聞き直さない。1ターンにつき発言候補は原則1件に絞る。",
 				"- userMemories / selfMemories で「関心がない」と明言された話題は絶対に出しません。",
 				"- droppedRecentAsks に却下理由があれば同じ内容や言い回しを繰り返さず、別の切り口・具体的な話題に切り替える。",
-				"- コードの作成・実行を伴う開発を試したい場合だけ devProposal を記入します（承認されるまで実行されません）。不要なら null にします。",
+				"- コードの作成・実行を伴う開発を試したい場合だけ devProposal に具体的な操作とファイル名を含めます（承認されるまで実行されません）。不要なら null にします。",
 				"- existingAsks や rejected 済みの devProposals と重複する内容は避けます。不要なら空配列にして構いません。",
 			].join("\n"),
 			prompt: JSON.stringify(
 				{
 					goal: input.goal,
+					...(priorResearch.length ? { priorResearch } : {}),
 					userFocus: input.userFocus,
 					targetInterest: input.targetInterest
 						? {
@@ -70,10 +90,12 @@ export async function runAskPhase(input: {
 							}
 						: null,
 					userMemories: userMems.map((m) => ({
+						id: m.id,
 						origin: m.origin,
 						text: m.text,
 					})),
 					selfMemories: selfMems.map((m) => ({
+						id: m.id,
 						origin: m.origin,
 						text: m.text,
 					})),
@@ -84,15 +106,20 @@ export async function runAskPhase(input: {
 						why: u.why,
 					})),
 					recentChat: chat.map((c) => ({
+						id: c.id,
 						role: c.role,
 						text: c.text.slice(0, 260),
 					})),
-					recentWiki: wiki.map((w) => ({
-						id: w.id,
-						title: w.title,
-						origins: w.origins,
-						summary: w.summary,
-					})),
+					...(input.finding
+						? { finding: input.finding }
+						: {
+								recentWiki: wiki.map((w) => ({
+									id: w.id,
+									title: w.title,
+									origins: w.origins,
+									summary: w.summary,
+								})),
+							}),
 					existingAsks: existingAsks.map((a) => ({
 						status: a.status,
 						kind: a.kind,
@@ -121,15 +148,20 @@ export async function runAskPhase(input: {
 		input.signal,
 	);
 
+	input.signal.throwIfAborted();
 	let createdAsks = 0;
 	for (const d of res.value.drafts) {
+		if (waiting && d.kind !== "share") continue;
 		const out = input.store.enqueueAsk({
 			kind: d.kind,
 			topic: d.topic,
 			text: d.text,
 			whyForUser: d.whyForUser,
 			origin: d.origin,
-			refs: d.refs,
+			...(input.finding ? { finding: input.finding } : {}),
+			refs: input.finding
+				? [`wiki:${input.finding.id}`, ...input.finding.refs, ...d.refs]
+				: d.refs,
 			interestId: input.targetInterest?.id ?? null,
 			at: t,
 		});
@@ -147,12 +179,13 @@ export async function runAskPhase(input: {
 	}
 
 	let proposedDev = false;
-	if (res.value.devProposal) {
+	if (!waiting && res.value.devProposal) {
 		const dp = res.value.devProposal;
 		const propRes = input.store.proposeDevelopment({
 			title: dp.title,
 			goal: dp.goal,
 			plan: dp.plan,
+			...(dp.operations ? { operations: dp.operations } : {}),
 			interestId: input.targetInterest?.id ?? null,
 			at: t,
 		});
@@ -174,6 +207,7 @@ export async function runAskPhase(input: {
 				refs: [`dev:${propRes.proposal.id}`],
 				interestId: input.targetInterest?.id ?? null,
 				proposalId: propRes.proposal.id,
+				...(input.finding ? { finding: input.finding } : {}),
 				at: t,
 			});
 			if (askRes.created && askRes.ask) {

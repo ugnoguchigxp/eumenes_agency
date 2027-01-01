@@ -9,6 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { createMemoryIndex } from "./memory-index.ts";
 import { rankByRelevance, textSimilarity } from "./search.ts";
 import {
 	interestAxes,
@@ -29,13 +30,15 @@ import {
 	type MemoryEntry,
 	type MemorySubject,
 	type Origin,
+	type Research,
 	type UsageRow,
 	type UserUnknown,
 	type WikiMeta,
 	type WikiNote,
 } from "./types.ts";
 
-const INTEREST_DEDUP_THRESHOLD = 0.72;
+const INTEREST_DEDUP_THRESHOLD = 0.62;
+const MAX_ACTIVE_INTERESTS = 14;
 const MEMORY_DEDUP_THRESHOLD = 0.78;
 const MEMORY_KEY_DEDUP_THRESHOLD = 0.85;
 const UNKNOWN_DEDUP_THRESHOLD = 0.72;
@@ -52,6 +55,76 @@ const MAX_OPEN_ASKS = 5;
 const MAX_ASKS = 100;
 const MAX_FEED_ITEMS = 200;
 const MAX_WIKI_BODY = 32_000;
+const MAX_WIKI_APPEND_CHARS = 3_500;
+const GENERIC_HEADING_RE =
+	/^(補足|追記|出典|参考|まとめ|要点|結論|限界|残る問い|確認できた事実|実験|検証|メモ|更新|notes?|summary|references?|updates?)/iu;
+
+export type WikiWriteGuardResult =
+	| { readonly ok: true }
+	| {
+			readonly ok: false;
+			readonly reason: string;
+			readonly message: string;
+	  };
+
+/**
+ * Enforces "1 topic = 1 note" atomic Wiki hygiene before writing onto an
+ * existing note. Direct `store.writeWiki` remains unrestricted for callers
+ * that intentionally manage full rewrites or test fixtures.
+ */
+export function checkWikiWriteGuard(
+	existing: WikiNote | null,
+	incoming: {
+		readonly title: string;
+		readonly body: string;
+		readonly append: boolean;
+	},
+): WikiWriteGuardResult {
+	if (!existing) return { ok: true };
+	const incomingTitle = incoming.title.trim();
+	if (incomingTitle && textSimilarity(incomingTitle, existing.title) < 0.45) {
+		return {
+			ok: false,
+			reason: "topic_mismatch",
+			message: `blocked: topic_mismatch（既存ノート「${existing.title}」とテーマが異なります。新しい id/title で別ノートを作り、refs に "wiki:${existing.id}" を入れてください）`,
+		};
+	}
+	if (incoming.append) {
+		if (existing.body.length >= MAX_WIKI_APPEND_CHARS) {
+			return {
+				ok: false,
+				reason: "wiki_too_long_for_append",
+				message: `blocked: wiki_too_long_for_append（既存ノート「${existing.title}」は ${existing.body.length} 文字あり肥大化しています。別の id/title で独立ノートを作るか、append: false で簡潔に要約してください）`,
+			};
+		}
+		const trimmedBody = incoming.body.trim();
+		const headingMatch = /^#{1,2}\s+([^\n]+)/u.exec(trimmedBody);
+		const heading = headingMatch?.[1]?.trim() ?? "";
+		if (
+			existing.body.length >= 800 &&
+			heading.length >= 6 &&
+			!GENERIC_HEADING_RE.test(heading) &&
+			textSimilarity(heading, existing.title) < 0.35
+		) {
+			return {
+				ok: false,
+				reason: "new_subtopic_use_new_note",
+				message: `blocked: new_subtopic_use_new_note（見出し「${heading}」は既存ノート「${existing.title}」とは別のサブトピックです。新しいノートに分けて refs に "wiki:${existing.id}" を入れてください）`,
+			};
+		}
+	} else if (
+		existing.body.length >= 1_500 &&
+		textSimilarity(incoming.body.slice(0, 800), existing.body.slice(0, 800)) <
+			0.2
+	) {
+		return {
+			ok: false,
+			reason: "different_topic_overwrite",
+			message: `blocked: different_topic_overwrite（既存ノート「${existing.title}」を別内容で上書きしようとしています。新しい id/title で別ノートを作ってください）`,
+		};
+	}
+	return { ok: true };
+}
 
 const originSet = new Set<string>(origins);
 const subjectSet = new Set<string>(memorySubjects);
@@ -118,6 +191,11 @@ function normalizeMemory(
 		subject,
 		origin,
 		text: raw.text,
+		...(raw.wiki &&
+		typeof raw.wiki.id === "string" &&
+		typeof raw.wiki.revision === "string"
+			? { wiki: { id: raw.wiki.id, revision: raw.wiki.revision } }
+			: {}),
 		...(typeof raw.key === "string" && raw.key ? { key: raw.key } : {}),
 		...(typeof raw.supersededBy === "string" && raw.supersededBy
 			? { supersededBy: raw.supersededBy }
@@ -169,6 +247,7 @@ function safeWikiId(raw: string): string {
 function formatWikiFile(note: WikiNote): string {
 	const meta: WikiMeta = {
 		id: note.id,
+		...(note.revision ? { revision: note.revision } : {}),
 		title: note.title,
 		tags: note.tags,
 		origins: note.origins,
@@ -204,6 +283,9 @@ function parseWikiFile(fallbackId: string, raw: string): WikiNote | null {
 			? parsed.origins.filter(isOrigin)
 			: [];
 		return {
+			...(typeof parsed.revision === "string"
+				? { revision: parsed.revision }
+				: {}),
 			id: typeof parsed.id === "string" && parsed.id ? parsed.id : fallbackId,
 			title:
 				typeof parsed.title === "string" && parsed.title
@@ -247,6 +329,10 @@ export interface PersonStore {
 	readonly sandboxDir: string;
 	readonly wikiDir: string;
 	// Memory
+	readonly memoryRevision: number;
+	readonly wikiRevision: number;
+	consolidatedUserId(): string | null;
+	markConsolidated(userId: string): void;
 	addMemory(input: {
 		subject?: MemorySubject;
 		origin: Origin;
@@ -277,7 +363,8 @@ export interface PersonStore {
 		readonly created: boolean;
 		readonly replaced: boolean;
 	};
-	forgetMemories(queryOrId: string): number;
+	forgetMemories(queryOrId: string, turnId?: string): number;
+	isSuppressed(ref: string): boolean;
 	recentMemories(limit?: number): MemoryEntry[];
 	userMemories(limit?: number): MemoryEntry[];
 	selfMemories(limit?: number): MemoryEntry[];
@@ -368,6 +455,7 @@ export interface PersonStore {
 	): InterestNode | null;
 	// Wiki
 	writeWiki(input: {
+		lookup?: readonly string[];
 		id?: string;
 		title: string;
 		body: string;
@@ -395,6 +483,9 @@ export interface PersonStore {
 	recentFeedItems(limit?: number): FeedItem[];
 	seenFeedIds(): Set<string>;
 	markFeedsRead(ids: readonly string[]): void;
+	// Only active research and one interrupted investigation are retained.
+	research(): readonly Research[];
+	saveResearch(items: readonly Research[]): void;
 	// Dev Proposals
 	listDevProposals(): DevProposal[];
 	getDevProposal(id: string): DevProposal | null;
@@ -402,6 +493,7 @@ export interface PersonStore {
 		title: string;
 		goal: string;
 		plan: string;
+		operations?: NonNullable<DevProposal["operations"]>;
 		interestId?: string | null;
 		at?: number;
 	}): {
@@ -414,6 +506,8 @@ export interface PersonStore {
 		status: DevProposalStatus,
 		patch?: {
 			decisionReason?: string;
+			approval?: NonNullable<DevProposal["approval"]>;
+			result?: NonNullable<DevProposal["result"]>;
 			resultSummary?: string;
 			files?: readonly string[];
 			at?: number;
@@ -431,6 +525,9 @@ export interface PersonStore {
 		refs?: readonly string[];
 		interestId?: string | null;
 		proposalId?: string;
+		finding?: NonNullable<AskDraft["finding"]>;
+		report?: NonNullable<AskDraft["report"]>;
+		request?: NonNullable<AskDraft["request"]>;
 		at?: number;
 	}): {
 		readonly ask: AskDraft | null;
@@ -444,6 +541,10 @@ export interface PersonStore {
 		at?: number,
 	): AskDraft | null;
 	incrementAskHold(id: string, reason: string, at?: number): AskDraft | null;
+	// Synchronous changes that invalidate a pending speech decision.
+	readonly speechRevision: number;
+	openQuestion(): ChatTurn | null;
+	latestUserId(): string | null;
 	// Chat / Trace / Usage
 	appendChat(turn: Omit<ChatTurn, "id"> & { id?: string }): ChatTurn;
 	recentChat(limit?: number): ChatTurn[];
@@ -461,10 +562,13 @@ export function createPersonStore(
 	const wikiDir = join(root, "wiki");
 	const sandboxDir = join(root, "sandbox");
 	const memoryPath = join(root, "memory.jsonl");
+	const cursorPath = join(root, "memory-cursor.json");
 	const unknownsPath = join(root, "unknowns.json");
 	const knowledgeUnknownsPath = join(root, "knowledge-unknowns.json");
 	const interestsPath = join(root, "interests.json");
 	const feedsPath = join(root, "feeds.json");
+	const researchPath = join(root, "research.json");
+	let research: readonly Research[] | undefined;
 	const devProposalsPath = join(root, "dev-proposals.json");
 	const asksPath = join(root, "asks.json");
 	const chatPath = join(root, "chat.jsonl");
@@ -475,12 +579,72 @@ export function createPersonStore(
 	ensureDir(wikiDir);
 	ensureDir(sandboxDir);
 
+	// One writer per person. Build once on first use and publish only after
+	// the append / atomic replacement succeeds.
+	let memoryRevision = 0;
+	let wikiRevision = 0;
+	let memorySnapshot: MemoryEntry[] | undefined;
+	let index: ReturnType<typeof createMemoryIndex> | undefined;
 	const loadMemories = () =>
-		readJsonl<Partial<MemoryEntry> & { id: string; text: string }>(
-			memoryPath,
-		).map(normalizeMemory);
-	const activeMemories = () =>
-		loadMemories().filter((m) => !m.forgotten && !m.supersededBy);
+		(memorySnapshot ??= readJsonl<
+			Partial<MemoryEntry> & { id: string; text: string }
+		>(memoryPath).map(normalizeMemory));
+	// Wiki pointers are searchable alongside personal memories but never
+	// appear as personal facts or as candidates for semantic replacement.
+	const memories = () => {
+		if (!index) {
+			const rows = loadMemories();
+			const current = new Map(loadWikiNotes().map((note) => [note.id, note]));
+			const live = rows.filter((m) => {
+				if (!m.wiki) return true;
+				const note = current.get(m.wiki.id);
+				if (!note || m.wiki.revision !== (note.revision ?? "legacy"))
+					return false;
+				current.delete(note.id);
+				return true;
+			});
+			// Older stores and an interrupted two-file write recover from the
+			// canonical note, without a startup migration or another LLM call.
+			index = createMemoryIndex([
+				...live,
+				...[...current.values()].map((note) => wikiPointer(note)),
+			]);
+		}
+		return index;
+	};
+	const appendMemory = (entry: MemoryEntry) => {
+		appendJsonl(memoryPath, entry);
+		if (entry.wiki) suppressed?.delete(`wiki:${entry.wiki.id}`);
+		memorySnapshot?.push(entry);
+		index?.add(entry);
+		memoryRevision++;
+	};
+	let suppressed: Set<string> | undefined;
+	const blockedRefs = () => {
+		if (!suppressed) {
+			suppressed = new Set<string>();
+			const rows = loadMemories();
+			const byId = new Map(rows.map((m) => [m.id, m]));
+			for (const m of rows) {
+				if (!m.forgotten && !m.supersededBy) continue;
+				suppressed.add(m.id);
+				if (m.wiki && m.forgotten) suppressed.add(`wiki:${m.wiki.id}`);
+				const successor = m.supersededBy ? byId.get(m.supersededBy) : undefined;
+				for (const ref of m.refs) {
+					// A paraphrase still cites its source. Explicit forget wins.
+					if (
+						ref.startsWith("msg-") &&
+						(m.forgotten || !successor?.refs.includes(ref))
+					)
+						suppressed.add(ref);
+				}
+			}
+			for (const m of rows)
+				if (m.wiki && !m.forgotten && !m.supersededBy)
+					suppressed.delete(`wiki:${m.wiki.id}`);
+		}
+		return suppressed;
+	};
 	const loadUnknowns = () => readJsonOr<UserUnknown[]>(unknownsPath, []);
 	const saveUnknowns = (items: readonly UserUnknown[]) =>
 		writeJsonAtomic(unknownsPath, items.slice(-MAX_UNKNOWNS));
@@ -504,7 +668,7 @@ export function createPersonStore(
 		].sort((a, b) => a.createdAt - b.createdAt);
 		writeJsonAtomic(knowledgeUnknownsPath, trimmed);
 	};
-	const rewriteMemories = (rows: readonly MemoryEntry[]) => {
+	const rewriteMemories = (rows: MemoryEntry[]) => {
 		ensureDir(root);
 		const tmp = `${memoryPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
 		const content = rows.length
@@ -512,6 +676,35 @@ export function createPersonStore(
 			: "";
 		writeFileSync(tmp, content, "utf8");
 		renameSync(tmp, memoryPath);
+		if (index) {
+			const old = loadMemories();
+			index.remove(old.filter((m, i) => rows[i] !== m));
+			for (const entry of rows.slice(old.length)) index.add(entry);
+		}
+		memorySnapshot = rows;
+		memoryRevision++;
+		suppressed = undefined;
+		wikiSnapshot = undefined;
+		speechRevision++;
+		const refs = blockedRefs();
+		const asks = loadAsks();
+		let changed = false;
+		for (const [i, a] of asks.entries()) {
+			if (
+				a.status === "draft" &&
+				!a.report &&
+				a.refs.some((ref) => refs.has(ref))
+			) {
+				asks[i] = {
+					...a,
+					status: "dropped",
+					decisionReason: "source_withdrawn",
+					updatedAt: now(),
+				};
+				changed = true;
+			}
+		}
+		if (changed) saveAsks(asks);
 	};
 
 	const loadInterests = () =>
@@ -526,16 +719,93 @@ export function createPersonStore(
 		readJsonOr<FeedsState>(feedsPath, { sources: [], items: [] });
 	const saveFeeds = (state: FeedsState) => writeJsonAtomic(feedsPath, state);
 
+	let speechRevision = 0;
+	// Fold metadata during the first normal chat read. A long gap or restart
+	// must not make an unanswered question look answered.
+	let indexed = false;
+	const tailLimit = 32;
+	let chatTail: ChatTurn[] = [];
+	let question: ChatTurn | null = null;
+	let lastUserId: string | null = null;
+	const observe = (turn: ChatTurn) => {
+		if (turn.role === "user") lastUserId = turn.id;
+		if (turn.purpose === "question" || turn.purpose === "permission")
+			question = turn;
+		if (question && turn.resolution?.questionTurnId === question.id)
+			question = null;
+	};
+	const loadChat = () => {
+		const rows = readJsonl<ChatTurn>(chatPath);
+		if (!indexed) {
+			for (const row of rows) observe(row);
+			if (
+				question?.proposalId &&
+				!loadDevProposals().some(
+					(p) => p.id === question?.proposalId && p.status === "pending",
+				)
+			)
+				question = null;
+			chatTail = rows.slice(-tailLimit);
+			indexed = true;
+		}
+		return rows;
+	};
 	const loadDevProposals = () =>
 		readJsonOr<DevProposal[]>(devProposalsPath, []);
-	const saveDevProposals = (items: readonly DevProposal[]) =>
-		writeJsonAtomic(devProposalsPath, items.slice(-MAX_DEV_PROPOSALS));
+	const saveDevProposals = (items: readonly DevProposal[]) => {
+		writeJsonAtomic(
+			devProposalsPath,
+			items.filter(
+				(p, i) =>
+					i >= items.length - MAX_DEV_PROPOSALS ||
+					p.status === "pending" ||
+					p.status === "approved",
+			),
+		);
+		speechRevision++;
+	};
 
-	const loadAsks = () => readJsonOr<AskDraft[]>(asksPath, []);
-	const saveAsks = (items: readonly AskDraft[]) =>
-		writeJsonAtomic(asksPath, items.slice(-MAX_ASKS));
+	let recovered = false;
+	let pending: AskDraft[] | undefined;
+	const loadAsks = () => {
+		const items = readJsonOr<AskDraft[]>(asksPath, []);
+		if (!recovered) {
+			recovered = true;
+			// Reconcile deliveries interrupted between the chat append and status update.
+			if (items.some((a) => a.status === "sending")) {
+				const delivered = new Set(loadChat().map((m) => m.askId));
+				for (const [i, a] of items.entries())
+					if (a.status === "sending" && delivered.has(a.id))
+						items[i] = { ...a, status: "spoken" };
+				saveAsks(items);
+			}
+		}
+		return items;
+	};
+	const saveAsks = (items: readonly AskDraft[]) => {
+		pending = undefined;
+		writeJsonAtomic(
+			asksPath,
+			items.filter(
+				(a, i) =>
+					i >= items.length - MAX_ASKS ||
+					a.status === "draft" ||
+					a.status === "sending",
+			),
+		);
+		speechRevision++;
+	};
 
+	let wikiSnapshot: WikiNote[] | undefined;
+	const visibleWiki = (note: WikiNote) => {
+		const refs = blockedRefs();
+		return (
+			!refs.has(`wiki:${note.id}@${note.revision ?? "legacy"}`) &&
+			!note.refs.some((ref) => refs.has(ref))
+		);
+	};
 	const loadWikiNotes = (): WikiNote[] => {
+		if (wikiSnapshot) return wikiSnapshot;
 		if (!existsSync(wikiDir)) return [];
 		const notes: WikiNote[] = [];
 		for (const file of readdirSync(wikiDir)) {
@@ -544,13 +814,69 @@ export function createPersonStore(
 			try {
 				const raw = readFileSync(join(wikiDir, file), "utf8");
 				const parsed = parseWikiFile(id, raw);
-				if (parsed) notes.push(parsed);
+				if (parsed && visibleWiki(parsed)) notes.push(parsed);
 			} catch {
 				// Ignore unreadable file.
 			}
 		}
 		notes.sort((a, b) => b.updatedAt - a.updatedAt);
+		wikiSnapshot = notes;
+		queueMicrotask(() => {
+			wikiSnapshot = undefined;
+		});
 		return notes;
+	};
+
+	const currentPointer = (store: PersonStore, m: MemoryEntry) => {
+		if (!m.wiki) return true;
+		const note = store.readWiki(m.wiki.id);
+		return (
+			note?.id === m.wiki.id && (note.revision ?? "legacy") === m.wiki.revision
+		);
+	};
+	const wikiPointer = (
+		note: WikiNote,
+		lookup: readonly string[] = [],
+	): MemoryEntry => ({
+		id: `wiki:${note.id}@${note.revision ?? "legacy"}`,
+		wiki: { id: note.id, revision: note.revision ?? "legacy" },
+		at: note.updatedAt,
+		subject: "self",
+		origin: note.origins[0] ?? "self_thought",
+		text: `${note.title} — ${note.summary}`,
+		tags: [
+			...new Set([
+				...note.tags,
+				...lookup.map((x) => x.trim().slice(0, 160)).filter(Boolean),
+			]),
+		].slice(0, 16),
+		refs: [`wiki:${note.id}`],
+	});
+	const recordWiki = (
+		note: WikiNote,
+		prev: WikiNote | null,
+		lookup?: readonly string[],
+	) => {
+		const rows = loadMemories();
+		const previous = rows.find(
+			(m) => m.wiki?.id === note.id && !m.supersededBy && !m.forgotten,
+		);
+		// Keep earlier lookup terms when the same investigation is revised.
+		const pointer = wikiPointer(note, [
+			...(lookup ?? []),
+			...(prev && previous ? previous.tags : []),
+		]);
+		if (!previous) {
+			// Include legacy pointers materialized only in the search index.
+			const old = index?.all.find((m) => m.wiki?.id === note.id);
+			if (old) index?.remove([old]);
+			appendMemory(pointer);
+			return;
+		}
+		const next = rows.slice();
+		next[rows.indexOf(previous)] = { ...previous, supersededBy: pointer.id };
+		next.push(pointer);
+		rewriteMemories(next);
 	};
 
 	const insertMemory = (input: {
@@ -564,10 +890,10 @@ export function createPersonStore(
 		const trimmed = input.text.trim().slice(0, 1000);
 		const subject: MemorySubject =
 			input.subject ?? (input.origin === "user" ? "user" : "self");
-		const existing = activeMemories().find(
-			(m) =>
-				m.subject === subject &&
-				textSimilarity(m.text, trimmed) >= MEMORY_DEDUP_THRESHOLD,
+		const existing = memories().duplicate(
+			subject,
+			trimmed,
+			MEMORY_DEDUP_THRESHOLD,
 		);
 		if (existing) return { entry: existing, created: false };
 		const entry: MemoryEntry = {
@@ -583,7 +909,7 @@ export function createPersonStore(
 				...new Set((input.refs ?? []).map((r) => r.trim()).filter(Boolean)),
 			].slice(0, 8),
 		};
-		appendJsonl(memoryPath, entry);
+		appendMemory(entry);
 		return { entry, created: true };
 	};
 
@@ -630,12 +956,55 @@ export function createPersonStore(
 			updatedAt: at,
 			notes: [],
 		};
-		saveInterests([...items, node]);
+		let nextItems = items;
+		if (status === "active") {
+			const activeOrSeedCount = items.filter(
+				(i) => i.status === "active" || i.status === "seed",
+			).length;
+			if (activeOrSeedCount >= MAX_ACTIVE_INTERESTS) {
+				const oldestActive = items
+					.filter((i) => i.status === "active")
+					.sort((a, b) => a.updatedAt - b.updatedAt)[0];
+				if (oldestActive) {
+					nextItems = items.map((i) =>
+						i.id === oldestActive.id
+							? { ...i, status: "dormant" as const, updatedAt: at }
+							: i,
+					);
+				}
+			}
+		}
+		saveInterests([...nextItems, node]);
 		return { node, created: true };
 	};
 
 	return {
 		dataDir: root,
+		consolidatedUserId() {
+			const cursor = readJsonOr<unknown>(cursorPath, null);
+			return typeof cursor === "string" ? cursor : null;
+		},
+		markConsolidated(userId) {
+			writeJsonAtomic(cursorPath, userId);
+		},
+		get wikiRevision() {
+			return wikiRevision;
+		},
+		get memoryRevision() {
+			return memoryRevision;
+		},
+		get speechRevision() {
+			return speechRevision;
+		},
+		openQuestion() {
+			if (!indexed) loadChat();
+			if (question?.refs.some((ref) => blockedRefs().has(ref))) question = null;
+			return question;
+		},
+		latestUserId() {
+			if (!indexed) loadChat();
+			return lastUserId;
+		},
 		sandboxDir,
 		wikiDir,
 
@@ -655,7 +1024,7 @@ export function createPersonStore(
 					...new Set((input.refs ?? []).map((r) => r.trim()).filter(Boolean)),
 				].slice(0, 8),
 			};
-			appendJsonl(memoryPath, entry);
+			appendMemory(entry);
 			return entry;
 		},
 
@@ -672,7 +1041,12 @@ export function createPersonStore(
 			let targetIdx = -1;
 			if (replaceId) {
 				targetIdx = rows.findIndex(
-					(r) => !r.forgotten && !r.supersededBy && r.id === replaceId,
+					(r) =>
+						!r.forgotten &&
+						!r.wiki &&
+						!r.supersededBy &&
+						r.subject === subject &&
+						r.id === replaceId,
 				);
 			}
 			if (targetIdx < 0 && input.key) {
@@ -712,9 +1086,10 @@ export function createPersonStore(
 						...new Set((input.refs ?? []).map((r) => r.trim()).filter(Boolean)),
 					].slice(0, 8),
 				};
-				rows[targetIdx] = { ...prev, supersededBy: entry.id };
-				rows.push(entry);
-				rewriteMemories(rows);
+				const next = rows.slice();
+				next[targetIdx] = { ...prev, supersededBy: entry.id };
+				next.push(entry);
+				rewriteMemories(next);
 				return { entry, created: true, replaced: true };
 			}
 			if (input.key) {
@@ -732,7 +1107,7 @@ export function createPersonStore(
 						...new Set((input.refs ?? []).map((r) => r.trim()).filter(Boolean)),
 					].slice(0, 8),
 				};
-				appendJsonl(memoryPath, entry);
+				appendMemory(entry);
 				return { entry, created: true, replaced: false };
 			}
 			const res = insertMemory(input);
@@ -876,57 +1251,67 @@ export function createPersonStore(
 			return updated;
 		},
 
-		forgetMemories(queryOrId) {
+		isSuppressed(ref) {
+			return blockedRefs().has(ref);
+		},
+		forgetMemories(queryOrId, turnId) {
 			const q = queryOrId.trim().toLowerCase();
 			if (!q) return 0;
 			const rows = loadMemories();
+			// A legacy note may have no physical index row yet. Persist a
+			// tombstone only for matches so it cannot reappear on restart.
+			const ids = new Set(rows.map((r) => r.id));
+			const legacy = memories().all.filter((m) => m.wiki && !ids.has(m.id));
 			let count = 0;
-			const next = rows.map((row) => {
+			const next = [...rows, ...legacy].map((row) => {
 				if (row.forgotten) return row;
 				const matchId = row.id.toLowerCase() === q;
 				const matchText = row.text.toLowerCase().includes(q);
 				const matchTag = row.tags.some((t) => t.toLowerCase().includes(q));
 				if (matchId || matchText || matchTag) {
 					count++;
-					return { ...row, forgotten: true };
+					return {
+						...row,
+						forgotten: true,
+						refs: turnId ? [...row.refs, turnId] : row.refs,
+					};
 				}
 				return row;
 			});
-			if (count > 0) rewriteMemories(next);
+			if (count > 0) {
+				// Withdrawing a source can also invalidate pointers to notes
+				// that cite it, even when the note text did not match.
+				index = undefined;
+				rewriteMemories(
+					next.filter((row, i) => i < rows.length || row.forgotten),
+				);
+			}
 			return count;
 		},
 
 		recentMemories(limit = 12) {
-			return activeMemories().slice(-limit).reverse();
+			return memories()
+				.all.slice(-limit)
+				.reverse()
+				.filter((m) => currentPointer(this, m));
 		},
 
 		userMemories(limit = 12) {
-			return activeMemories()
-				.filter((m) => m.subject === "user")
-				.slice(-limit)
-				.reverse();
+			return memories().bySubject.user.slice(-limit).reverse();
 		},
 
 		selfMemories(limit = 12) {
-			return activeMemories()
-				.filter((m) => m.subject === "self")
-				.slice(-limit)
-				.reverse();
+			return memories().personalSelf.slice(-limit).reverse();
 		},
 
 		searchMemories(query, limit = 8, subject) {
-			const pool = subject
-				? activeMemories().filter((m) => m.subject === subject)
-				: activeMemories();
-			const docs = pool.map((m) => ({
-				entry: m,
-				text: `${m.text} ${m.tags.join(" ")}`,
-			}));
-			return rankByRelevance(query, docs, limit).map((d) => d.entry);
+			return memories()
+				.search(query, limit, subject)
+				.filter((m) => currentPointer(this, m));
 		},
 
 		listMemories() {
-			return activeMemories();
+			return memories().all.filter((m) => currentPointer(this, m));
 		},
 
 		listInterests() {
@@ -1001,9 +1386,10 @@ export function createPersonStore(
 		writeWiki(input) {
 			const id = safeWikiId(input.id ?? input.title);
 			const path = join(wikiDir, `${id}.md`);
-			const prev = existsSync(path)
+			const existing = existsSync(path)
 				? parseWikiFile(id, readFileSync(path, "utf8"))
 				: null;
+			const prev = existing && visibleWiki(existing) ? existing : null;
 			const nextBody =
 				input.append && prev
 					? `${prev.body}\n\n${input.body.trim()}`
@@ -1017,6 +1403,7 @@ export function createPersonStore(
 			];
 			const note: WikiNote = {
 				id,
+				revision: crypto.randomUUID(),
 				title: input.title.trim().slice(0, 120) || prev?.title || id,
 				tags: [
 					...new Set([
@@ -1049,6 +1436,44 @@ export function createPersonStore(
 			const tmp = `${path}.tmp-${crypto.randomUUID().slice(0, 8)}`;
 			writeFileSync(tmp, formatWikiFile(note), "utf8");
 			renameSync(tmp, path);
+			wikiSnapshot = undefined;
+			recordWiki(note, prev, input.lookup);
+			wikiRevision++;
+			// A promised result whose source changed goes back to the same
+			// research request. Never present the old conclusion as the new one.
+			if (prev) {
+				const affected = this.draftAsks().filter((a) => a.finding?.id === id);
+				if (affected.length) speechRevision++;
+				const reviews = affected.flatMap((a) =>
+					a.request
+						? [
+								{
+									...a.request,
+									next: `Wiki ${id} が改訂されたので、現在の根拠で結論を再確認する`,
+								},
+							]
+						: [],
+				);
+				if (reviews.length) {
+					const ids = new Set(reviews.map((r) => r.id));
+					this.saveResearch([
+						...this.research().filter((r) => !ids.has(r.id)),
+						...reviews,
+					]);
+					saveAsks(
+						loadAsks().map((a) =>
+							a.status === "draft" && a.request && ids.has(a.request.id)
+								? {
+										...a,
+										status: "dropped",
+										decisionReason: "source_revised",
+										updatedAt: note.updatedAt,
+									}
+								: a,
+						),
+					);
+				}
+			}
 			return note;
 		},
 
@@ -1057,10 +1482,11 @@ export function createPersonStore(
 			if (!key) return null;
 			const exactPath = join(wikiDir, `${safeWikiId(idOrTitle)}.md`);
 			if (existsSync(exactPath)) {
-				return parseWikiFile(
+				const note = parseWikiFile(
 					safeWikiId(idOrTitle),
 					readFileSync(exactPath, "utf8"),
 				);
+				return note && visibleWiki(note) ? note : null;
 			}
 			const all = loadWikiNotes();
 			return (
@@ -1086,6 +1512,7 @@ export function createPersonStore(
 			const docs = loadWikiNotes().map((n) => ({
 				meta: {
 					id: n.id,
+					...(n.revision ? { revision: n.revision } : {}),
 					title: n.title,
 					tags: n.tags,
 					origins: n.origins,
@@ -1168,6 +1595,13 @@ export function createPersonStore(
 			saveFeeds({ ...state, items });
 		},
 
+		research() {
+			return (research ??= readJsonOr<Research[]>(researchPath, []));
+		},
+		saveResearch(items) {
+			writeJsonAtomic(researchPath, items);
+			research = items;
+		},
 		listDevProposals() {
 			return loadDevProposals();
 		},
@@ -1214,6 +1648,7 @@ export function createPersonStore(
 				title,
 				goal,
 				plan,
+				...(input.operations ? { operations: input.operations } : {}),
 				interestId: input.interestId ?? null,
 				status: "pending",
 				createdAt: at,
@@ -1235,6 +1670,8 @@ export function createPersonStore(
 				...(patch?.decisionReason !== undefined
 					? { decisionReason: patch.decisionReason.trim().slice(0, 240) }
 					: {}),
+				...(patch?.approval ? { approval: patch.approval } : {}),
+				...(patch?.result ? { result: patch.result } : {}),
 				...(patch?.resultSummary !== undefined
 					? { resultSummary: patch.resultSummary.trim().slice(0, 500) }
 					: {}),
@@ -1244,6 +1681,7 @@ export function createPersonStore(
 			};
 			items[idx] = updated;
 			saveDevProposals(items);
+			if (question?.proposalId === id && status !== "pending") question = null;
 			return updated;
 		},
 
@@ -1252,25 +1690,40 @@ export function createPersonStore(
 		},
 
 		draftAsks() {
-			return loadAsks().filter((a) => a.status === "draft");
+			pending ??= loadAsks().filter((a) => a.status === "draft");
+			return pending.slice();
 		},
 
 		enqueueAsk(input) {
+			if (!input.report && input.refs?.some((ref) => blockedRefs().has(ref)))
+				return { ask: null, created: false, reason: "source_withdrawn" };
 			const topic = input.topic.trim().slice(0, 100);
-			const text = input.text.trim().slice(0, 400);
+			const text = input.text.trim().slice(0, input.report ? 1800 : 400);
 			const whyForUser = input.whyForUser.trim().slice(0, 240);
 			const at = input.at ?? now();
 			const items = loadAsks();
 			const openDrafts = items.filter((a) => a.status === "draft");
 			const needle = `${topic} ${text}`;
-			const existing = items
-				.filter((a) => a.status === "draft" || a.status === "spoken")
-				.slice(-20)
-				.find(
-					(a) =>
-						textSimilarity(`${a.topic} ${a.text}`, needle) >=
-						ASK_DEDUP_THRESHOLD,
-				);
+			const existing = input.report
+				? items.find(
+						(a) =>
+							a.report?.requestId === input.report?.requestId &&
+							a.report?.resultRef === input.report?.resultRef &&
+							a.report?.resultRevision === input.report?.resultRevision,
+					)
+				: items
+						.filter(
+							(a) =>
+								!a.report &&
+								a.proposalId === input.proposalId &&
+								(a.status === "draft" || a.status === "spoken"),
+						)
+						.slice(-20)
+						.find(
+							(a) =>
+								textSimilarity(`${a.topic} ${a.text}`, needle) >=
+								ASK_DEDUP_THRESHOLD,
+						);
 			if (existing) {
 				return {
 					ask: existing,
@@ -1279,7 +1732,12 @@ export function createPersonStore(
 				};
 			}
 			// Linked dev approval requests bypass the general draft cap so permission asks never vanish.
-			if (!input.proposalId && openDrafts.length >= MAX_OPEN_ASKS) {
+			if (
+				!input.report &&
+				!input.proposalId &&
+				openDrafts.filter((a) => !a.report && !a.proposalId).length >=
+					MAX_OPEN_ASKS
+			) {
 				return {
 					ask: null,
 					created: false,
@@ -1300,8 +1758,27 @@ export function createPersonStore(
 				...(input.proposalId !== undefined
 					? { proposalId: input.proposalId }
 					: {}),
+				...(input.finding ? { finding: input.finding } : {}),
+				...(input.report ? { report: input.report } : {}),
+				...(input.request ? { request: input.request } : {}),
 				status: "draft",
 			};
+			// A revised result replaces only the still-open version of that same work.
+			if (input.report) {
+				for (const [i, a] of items.entries())
+					if (
+						a.status === "draft" &&
+						a.report?.requestId === input.report.requestId &&
+						a.report.resultRef === input.report.resultRef
+					) {
+						items[i] = {
+							...a,
+							status: "dropped",
+							decisionReason: "superseded_result",
+							updatedAt: at,
+						};
+					}
+			}
 			saveAsks([...items, ask]);
 			return { ask, created: true };
 		},
@@ -1311,6 +1788,8 @@ export function createPersonStore(
 			const idx = items.findIndex((a) => a.id === id);
 			if (idx < 0) return null;
 			const prev = items[idx]!;
+			if (prev.status !== "draft" && prev.status !== "sending") return null;
+			if (prev.report && status === "dropped") return null;
 			const updated: AskDraft = {
 				...prev,
 				status,
@@ -1329,6 +1808,7 @@ export function createPersonStore(
 			const idx = items.findIndex((a) => a.id === id);
 			if (idx < 0) return null;
 			const prev = items[idx]!;
+			if (prev.status !== "draft") return null;
 			const updated: AskDraft = {
 				...prev,
 				holds: (prev.holds ?? 0) + 1,
@@ -1342,6 +1822,7 @@ export function createPersonStore(
 
 		appendChat(turn) {
 			const full: ChatTurn = {
+				...turn,
 				id: turn.id ?? `msg-${crypto.randomUUID().slice(0, 8)}`,
 				role: turn.role,
 				text: turn.text,
@@ -1349,11 +1830,27 @@ export function createPersonStore(
 				refs: [...turn.refs],
 			};
 			appendJsonl(chatPath, full);
+			speechRevision++;
+			if (indexed) {
+				observe(full);
+				chatTail.push(full);
+				if (chatTail.length > tailLimit) chatTail.shift();
+			}
 			return full;
 		},
 
 		recentChat(limit = 16) {
-			return readJsonl<ChatTurn>(chatPath).slice(-limit);
+			const rows = (
+				indexed && limit > 0 && limit <= tailLimit ? chatTail : loadChat()
+			).slice(-limit);
+			const suppressed = blockedRefs();
+			return suppressed.size
+				? rows.filter(
+						(m) =>
+							!suppressed.has(m.id) &&
+							!m.refs.some((ref) => suppressed.has(ref)),
+					)
+				: rows;
 		},
 
 		appendTrace(event) {

@@ -88,6 +88,20 @@ export interface SearchableDoc {
 	readonly text: string;
 }
 
+export function bm25Term(
+	n: number,
+	df: number,
+	freq: number,
+	length: number,
+	average: number,
+) {
+	const k1 = 1.2;
+	const b = 0.75;
+	const idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
+	const denom = freq + k1 * (1 - b + (b * length) / Math.max(1, average));
+	return idf * ((freq * (k1 + 1)) / denom);
+}
+
 /**
  * BM25-inspired ranking for small/medium local collections (memory, wiki,
  * interests, feeds). Returns top `limit` matching documents with score > 0.
@@ -112,8 +126,6 @@ export function rankByRelevance<T extends SearchableDoc>(
 		}
 	}
 	const avgLen = totalLen / Math.max(1, docs.length);
-	const k1 = 1.2;
-	const b = 0.75;
 	const n = docs.length;
 
 	const scored: { doc: T; score: number }[] = [];
@@ -128,10 +140,7 @@ export function rankByRelevance<T extends SearchableDoc>(
 		let score = 0;
 		for (const [term, freq] of tf) {
 			const df = docFreq.get(term) ?? 1;
-			const idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
-			const denom =
-				freq + k1 * (1 - b + (b * tokens.length) / Math.max(1, avgLen));
-			score += idf * ((freq * (k1 + 1)) / denom);
+			score += bm25Term(n, df, freq, tokens.length, avgLen);
 		}
 		scored.push({ doc: docs[i]!, score });
 	}

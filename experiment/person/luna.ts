@@ -41,6 +41,7 @@ export interface ToolTurnRequest {
 	readonly instructions: string;
 	readonly input: readonly ResponseInputItem[];
 	readonly tools: readonly ToolSpec[];
+	readonly replySchema?: z.ZodType;
 	readonly maxOutputTokens?: number;
 }
 
@@ -218,6 +219,13 @@ export function createLunaClient(input: {
 					service_tier: "default",
 					reasoning: { effort: req.effort },
 					max_output_tokens: maxOutput,
+					...(req.replySchema
+						? {
+								text: {
+									format: zodTextFormat(req.replySchema, "person_reply"),
+								},
+							}
+						: {}),
 					tools: req.tools.map((t) => ({
 						type: "function" as const,
 						name: t.name,

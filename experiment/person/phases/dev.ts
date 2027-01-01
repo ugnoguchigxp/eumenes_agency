@@ -1,4 +1,6 @@
 import type { ResponseInputItem } from "openai/resources/responses/responses";
+import { authorized, permit } from "../approval.ts";
+import type { DevelopmentReport } from "../../../src/agenda/contracts.ts";
 import type { LunaClient } from "../luna.ts";
 import type { Sandbox } from "../sandbox.ts";
 import type { PersonStore } from "../store.ts";
@@ -68,7 +70,15 @@ const devTools: readonly ToolSpec[] = [
 					type: "string",
 					description: "承認済みの提案 ID（dev-...）",
 				},
-				summary: { type: "string" },
+				summary: {
+					type: "string",
+					description: "実際の作業内容。実行成功だけで仮説の実証としない。",
+				},
+				remaining: {
+					type: "array",
+					items: { type: "string" },
+					description: "未検証・未完のこと",
+				},
 				files: { type: "array", items: { type: "string" } },
 			},
 		},
@@ -108,7 +118,7 @@ export async function runDevPhase(input: {
 }): Promise<{ readonly rounds: number; readonly completed: number }> {
 	const approved = input.store
 		.listDevProposals()
-		.filter((p) => p.status === "approved");
+		.filter((p) => authorized(p, input.sandbox.dir, input.now()));
 	if (approved.length === 0) {
 		return { rounds: 0, completed: 0 };
 	}
@@ -125,6 +135,7 @@ export async function runDevPhase(input: {
 						title: p.title,
 						goal: p.goal,
 						plan: p.plan,
+						operations: p.operations,
 					})),
 					null,
 					2,
@@ -135,6 +146,33 @@ export async function runDevPhase(input: {
 		},
 	];
 
+	const observations = new Map<string, DevelopmentReport["checks"]>();
+	const permittedProposal = (
+		id: string,
+		name: string,
+		args: Record<string, unknown>,
+	) => {
+		const proposal = approved.find((p) => p.id === id);
+		if (!proposal) return null;
+		if (name === "complete_development") {
+			const current = input.store.getDevProposal(id);
+			return current &&
+				authorized(current, input.sandbox.dir, input.now()) &&
+				current.approval?.sourceId === proposal.approval?.sourceId
+				? current
+				: null;
+		}
+		return permit(
+			input.store,
+			input.sandbox,
+			input.now(),
+			{ proposal },
+			name === "sandbox_write" ? "write" : "run",
+			String(args["path"] ?? ""),
+		)
+			? proposal
+			: null;
+	};
 	let rounds = 0;
 	let completed = 0;
 	const maxRounds = Math.max(5, input.config.maxDriveToolRounds);
@@ -192,15 +230,14 @@ export async function runDevPhase(input: {
 					}
 					case "sandbox_write": {
 						const proposalId = String(args["proposalId"] ?? "").trim();
-						const proposal = proposalId
-							? input.store.getDevProposal(proposalId)
-							: null;
-						if (!proposal || proposal.status !== "approved") {
+						const proposal = permittedProposal(proposalId, call.name, args);
+						if (!proposal) {
 							blocked = true;
 							summary = "blocked sandbox_write (approval required)";
 							output = "refused: development_requires_user_approval";
 							break;
 						}
+						observations.delete(proposalId);
 						const written = input.sandbox.write(
 							String(args["path"] ?? ""),
 							String(args["content"] ?? ""),
@@ -211,10 +248,8 @@ export async function runDevPhase(input: {
 					}
 					case "sandbox_run": {
 						const proposalId = String(args["proposalId"] ?? "").trim();
-						const proposal = proposalId
-							? input.store.getDevProposal(proposalId)
-							: null;
-						if (!proposal || proposal.status !== "approved") {
+						const proposal = permittedProposal(proposalId, call.name, args);
+						if (!proposal) {
 							blocked = true;
 							summary = "blocked sandbox_run (approval required)";
 							output = "refused: development_requires_user_approval";
@@ -222,16 +257,35 @@ export async function runDevPhase(input: {
 						}
 						const path = String(args["path"] ?? "");
 						const result = await input.sandbox.run(path, input.signal);
+						observations.set(proposalId, [
+							...(observations.get(proposalId) ?? []),
+							{
+								scope: `${path.slice(0, 110)} の実行 (exit=${result.exitCode ?? "不明"})`,
+								status:
+									result.aborted || result.timedOut || result.exitCode === null
+										? "unknown"
+										: result.exitCode === 0
+											? "passed"
+											: "failed",
+								source: "observed",
+								evidenceRefs: [call.id.slice(0, 160)],
+							},
+						]);
 						summary = `sandbox_run: ${path} (exit=${result.exitCode ?? "null"}, ${result.durationMs}ms)`;
 						output = JSON.stringify(result);
 						break;
 					}
 					case "complete_development": {
+						const { developmentReportSchema } =
+							await import("../../../src/agenda/contracts.ts");
+						const { developmentReportText } =
+							await import("../../../src/agenda/development-report.ts");
+						const { resultRef } =
+							await import("../../../src/agenda/evidence.ts");
+						input.signal.throwIfAborted();
 						const proposalId = String(args["proposalId"] ?? "").trim();
-						const proposal = proposalId
-							? input.store.getDevProposal(proposalId)
-							: null;
-						if (!proposal || proposal.status !== "approved") {
+						const proposal = permittedProposal(proposalId, call.name, args);
+						if (!proposal) {
 							blocked = true;
 							summary = "blocked complete_development (approval required)";
 							output = "refused: development_requires_user_approval";
@@ -239,32 +293,61 @@ export async function runDevPhase(input: {
 						}
 						const resultSummary = String(args["summary"] ?? "").trim();
 						const files = asStringArray(args["files"]);
+						const at = input.now(),
+							revision = crypto.randomUUID();
+						const development = developmentReportSchema.parse({
+							version: 1,
+							work: resultSummary.slice(0, 500),
+							targetRevision: revision,
+							checks: observations.get(proposalId)?.slice(-4) ?? [
+								{
+									scope: "今回の実行確認",
+									status: "unknown",
+									source: "unavailable",
+									evidenceRefs: [],
+								},
+							],
+							remaining: asStringArray(args["remaining"])
+								.slice(0, 3)
+								.map((s) => s.slice(0, 180)),
+						});
+						const note = {
+							id: proposalId,
+							title: proposal.title,
+							summary: resultSummary,
+							at,
+							refs: files,
+							revision,
+							development,
+						};
 						const updated = input.store.setDevProposalStatus(
 							proposalId,
 							"completed",
 							{
 								resultSummary,
+								result: { revision, development },
 								...(files.length ? { files } : {}),
 								at: input.now(),
 							},
 						);
 						completed++;
+						const askRes = input.store.enqueueAsk({
+							kind: "share",
+							topic: `開発完了: ${proposal.title}`,
+							text: developmentReportText(note),
+							report: resultRef(proposalId, note),
+							whyForUser: "承認いただいた開発・実験の結果報告",
+							origin: "sandbox",
+							refs: [`dev:${proposalId}`, ...files.map((f) => `sandbox:${f}`)],
+							interestId: proposal.interestId,
+							at: input.now(),
+						});
 						input.emit({
 							type: "dev_completed",
 							at: input.now(),
 							id: proposalId,
 							title: proposal.title,
 							summary: resultSummary,
-						});
-						const askRes = input.store.enqueueAsk({
-							kind: "share",
-							topic: `開発完了: ${proposal.title}`,
-							text: `${proposal.title} — ${resultSummary}`,
-							whyForUser: "承認いただいた開発・実験の結果報告",
-							origin: "sandbox",
-							refs: [`dev:${proposalId}`, ...files.map((f) => `sandbox:${f}`)],
-							interestId: proposal.interestId,
-							at: input.now(),
 						});
 						if (askRes.created && askRes.ask) {
 							input.emit({

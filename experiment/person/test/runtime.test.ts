@@ -170,6 +170,46 @@ describe("person runtime", () => {
 							usd: 0,
 						};
 					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_editorial"
+					) {
+						return {
+							value: {
+								reflection: "水路跡が道のカーブに残る知見は独立ノートに値する",
+								decision: "new_note",
+								reason: "公園メモとは別トピックの調査知見",
+								targetWikiId: null,
+								newTopicId: "old-map-curves",
+								newTitle: "古地図と暗渠メモ",
+								relatedWikiIds: ["park-seed"],
+								whatToInclude: ["水路の跡が道のカーブとして残る"],
+								whatToOmit: ["細かな地名一覧"],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+								dismissedUnknowns: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_note_draft"
+					) {
+						return {
+							value: {
+								title: "古地図と暗渠メモ",
+								summary: "水路の跡が道のカーブとして残る。",
+								body: "水路の跡が道のカーブとして残ることがある。",
+								tags: ["古地図", "暗渠"],
+								origins: ["web"],
+								refs: ["https://example.com/map"],
+								openQuestions: ["大正地図でも確認できるか？"],
+								append: false,
+							} as never,
+							usd: 0,
+						};
+					}
 					throw new Error(`unexpected structured layer: ${req.layer}`);
 				},
 
@@ -180,7 +220,10 @@ describe("person runtime", () => {
 							"暗渠と公園の境界",
 						);
 						sawDevToolsInKnowledge = req.tools.some(
-							(t) => t.name === "sandbox_write" || t.name === "sandbox_run",
+							(t) =>
+								t.name === "sandbox_write" ||
+								t.name === "sandbox_run" ||
+								t.name === "wiki_write",
 						);
 						knowledgeRound++;
 						if (knowledgeRound === 1) {
@@ -199,18 +242,6 @@ describe("person runtime", () => {
 										name: "web_search",
 										arguments: JSON.stringify({
 											query: "tokyo old map underground river curve",
-										}),
-									},
-									{
-										id: "k3",
-										name: "wiki_write",
-										arguments: JSON.stringify({
-											id: "old-map-curves",
-											title: "古地図と暗渠メモ",
-											body: "水路の跡が道のカーブとして残ることがある。",
-											origins: ["web"],
-											refs: ["https://example.com/map"],
-											openQuestions: ["大正地図でも確認できるか？"],
 										}),
 									},
 								],
@@ -279,6 +310,9 @@ describe("person runtime", () => {
 			expect(sawDevToolsInKnowledge).toBe(false);
 			expect(searchCount).toBe(1);
 			expect(store.readWiki("old-map-curves")?.origins).toEqual(["web"]);
+			expect(store.readWiki("old-map-curves")?.refs).toContain(
+				"wiki:park-seed",
+			);
 			expect(store.readWiki("old-map-curves")?.openQuestions).toEqual([
 				"大正地図でも確認できるか？",
 			]);
@@ -882,6 +916,47 @@ describe("person runtime", () => {
 							usd: 0,
 						};
 					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_editorial"
+					) {
+						wikiIdx++;
+						return {
+							value: {
+								reflection: `新しい知見 ${wikiIdx}`,
+								decision: "new_note",
+								reason: "独立ノートにする",
+								targetWikiId: null,
+								newTopicId: `note-${wikiIdx}`,
+								newTitle: `調査メモ ${wikiIdx}`,
+								relatedWikiIds: [],
+								whatToInclude: ["新しい論文要点"],
+								whatToOmit: [],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+								dismissedUnknowns: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_note_draft"
+					) {
+						return {
+							value: {
+								title: `調査メモ ${wikiIdx}`,
+								summary: "新しい論文要点。",
+								body: "新しい論文要点。",
+								tags: [],
+								origins: ["web"],
+								refs: [],
+								openQuestions: [],
+								append: false,
+							} as never,
+							usd: 0,
+						};
+					}
 					return {
 						value: {
 							summary: "",
@@ -895,19 +970,21 @@ describe("person runtime", () => {
 				async completeTools(req) {
 					if (req.layer === "knowledge") {
 						knowledgeCalls++;
+						const queries = [
+							"proactive agent benchmark evaluation metrics",
+							"autonomous assistant interruption cost study",
+						];
 						if (knowledgeCalls % 2 === 1) {
-							wikiIdx++;
 							return {
 								text: "",
 								toolCalls: [
 									{
-										id: `kw-${wikiIdx}`,
-										name: "wiki_write",
+										id: `ks-${knowledgeCalls}`,
+										name: "web_search",
 										arguments: JSON.stringify({
-											id: `note-${wikiIdx}`,
-											title: `調査メモ ${wikiIdx}`,
-											body: "新しい論文要点。",
-											origins: ["web"],
+											query:
+												queries[Math.floor(knowledgeCalls / 2)] ??
+												`distinct topic ${knowledgeCalls}`,
 										}),
 									},
 								],
@@ -1139,6 +1216,83 @@ describe("person runtime", () => {
 							usd: 0,
 						};
 					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_editorial"
+					) {
+						if (stepNum === 1) {
+							return {
+								value: {
+									reflection:
+										"2件の未知を抽出し、1件を核心・1件を細部として記録",
+									decision: "new_note",
+									reason: "評価手法の初期ノートを作成",
+									targetWikiId: null,
+									newTopicId: "eval-overview",
+									newTitle: "評価手法の概観",
+									relatedWikiIds: [],
+									whatToInclude: ["介入コストと機会損失の概念"],
+									whatToOmit: ["細かい丸め規則"],
+									newUnknowns: [
+										{
+											topic: "介入コストと機会損失",
+											question:
+												"介入コストと見逃し損失の交換レートはどう決めるか？",
+											why: "評価設計の核心",
+											sourceRef: "https://example.com/eval",
+										},
+										{
+											topic: "古い論文の付録表記",
+											question: "2005年論文の表3の小数第4位の丸め規則は何か？",
+											why: "気になった細部",
+											sourceRef: "https://example.com/chi2005",
+										},
+									],
+									resolvedUnknownIds: [],
+									dismissedUnknowns: [],
+								} as never,
+								usd: 0,
+							};
+						}
+						return {
+							value: {
+								reflection: "先行研究の比較表で核心の問いを解決した",
+								decision: "new_note",
+								reason: "独立ノートとして残して未知を解決",
+								targetWikiId: null,
+								newTopicId: "tradeoff-note",
+								newTitle: "介入コストと見逃し損失のトレードオフ",
+								relatedWikiIds: ["eval-overview"],
+								whatToInclude: ["比較表の要点"],
+								whatToOmit: [],
+								newUnknowns: [],
+								resolvedUnknownIds: [addedKeepId],
+								dismissedUnknowns: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_note_draft"
+					) {
+						return {
+							value: {
+								title:
+									stepNum === 1
+										? "評価手法の概観"
+										: "介入コストと見逃し損失のトレードオフ",
+								summary: "評価要点メモ。",
+								body: "比較表の要点と交換レート設計の整理。",
+								tags: ["評価"],
+								origins: ["web"],
+								refs: ["https://example.com/eval"],
+								openQuestions: [],
+								append: false,
+							} as never,
+							usd: 0,
+						};
+					}
 					return {
 						value: {
 							summary: "",
@@ -1161,23 +1315,9 @@ describe("person runtime", () => {
 								toolCalls: [
 									{
 										id: "ku1",
-										name: "knowledge_unknown_add",
+										name: "web_search",
 										arguments: JSON.stringify({
-											topic: "介入コストと機会損失",
-											question:
-												"介入コストと見逃し損失の交換レートはどう決めるか？",
-											why: "評価設計の核心",
-											sourceRef: "https://example.com/eval",
-										}),
-									},
-									{
-										id: "ku2",
-										name: "knowledge_unknown_add",
-										arguments: JSON.stringify({
-											topic: "古い論文の付録表記",
-											question: "2005年論文の表3の小数第4位の丸め規則は何か？",
-											why: "気になった細部",
-											sourceRef: "https://example.com/chi2005",
+											query: "proactive agent interruption cost tradeoff",
 										}),
 									},
 								],
@@ -1186,14 +1326,8 @@ describe("person runtime", () => {
 							};
 						}
 						if (knowledgeCall === 2) {
-							const created = store.listKnowledgeUnknowns(["open"]);
-							addedKeepId =
-								created.find((u) => u.topic === "介入コストと機会損失")?.id ??
-								"";
-							addedDropId =
-								created.find((u) => u.topic === "古い論文の付録表記")?.id ?? "";
 							return {
-								text: "登録完了",
+								text: "初回調査完了",
 								toolCalls: [],
 								opaqueOutput: [],
 								usd: 0,
@@ -1207,13 +1341,10 @@ describe("person runtime", () => {
 								text: "",
 								toolCalls: [
 									{
-										id: "ku-resolve",
-										name: "knowledge_unknown_update",
+										id: "ku2",
+										name: "web_search",
 										arguments: JSON.stringify({
-											id: addedKeepId,
-											status: "resolved",
-											reason: "先行研究で比較表を見つけた",
-											resolvedByWikiId: "tradeoff-note",
+											query: "missed intervention opportunity loss table",
 										}),
 									},
 								],
@@ -1222,7 +1353,7 @@ describe("person runtime", () => {
 							};
 						}
 						return {
-							text: "解決完了",
+							text: "解決調査完了",
 							toolCalls: [],
 							opaqueOutput: [],
 							usd: 0,
@@ -1244,6 +1375,11 @@ describe("person runtime", () => {
 			});
 
 			await runtime.drive.step(new AbortController().signal);
+			const created = store.listKnowledgeUnknowns(["open"]);
+			addedKeepId =
+				created.find((u) => u.topic === "介入コストと機会損失")?.id ?? "";
+			addedDropId =
+				created.find((u) => u.topic === "古い論文の付録表記")?.id ?? "";
 			expect(addedKeepId).toBeTruthy();
 			expect(addedDropId).toBeTruthy();
 			expect(events.some((e) => e.type === "knowledge_unknown_added")).toBe(
@@ -1321,6 +1457,46 @@ describe("person runtime", () => {
 							usd: 0,
 						};
 					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_editorial"
+					) {
+						return {
+							value: {
+								reflection: "新しい事実を残す",
+								decision: "new_note",
+								reason: "独立ノート",
+								targetWikiId: null,
+								newTopicId: `note-b-${Math.ceil(knowledgeSteps / 2)}`,
+								newTitle: `平衡テスト ${Math.ceil(knowledgeSteps / 2)}`,
+								relatedWikiIds: [],
+								whatToInclude: ["新しい事実"],
+								whatToOmit: [],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+								dismissedUnknowns: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_note_draft"
+					) {
+						return {
+							value: {
+								title: `平衡テスト ${Math.ceil(knowledgeSteps / 2)}`,
+								summary: "新しい事実。",
+								body: "新しい事実。",
+								tags: [],
+								origins: ["web"],
+								refs: [],
+								openQuestions: [],
+								append: false,
+							} as never,
+							usd: 0,
+						};
+					}
 					return {
 						value: {
 							summary: "",
@@ -1334,19 +1510,21 @@ describe("person runtime", () => {
 				async completeTools(req) {
 					if (req.layer === "knowledge") {
 						knowledgeSteps++;
+						const queries = [
+							"quantum error correction surface code",
+							"deep sea hydrothermal vent metabolism",
+							"grid cryptography key size comparison",
+						];
 						if (knowledgeSteps % 2 === 1) {
 							const n = Math.ceil(knowledgeSteps / 2);
 							return {
 								text: "",
 								toolCalls: [
 									{
-										id: `w-${n}`,
-										name: "wiki_write",
+										id: `s-${n}`,
+										name: "web_search",
 										arguments: JSON.stringify({
-											id: `note-b-${n}`,
-											title: `平衡テスト ${n}`,
-											body: "新しい事実。",
-											origins: ["web"],
+											query: queries[n - 1] ?? `topic ${n}`,
 										}),
 									},
 								],
@@ -1523,6 +1701,357 @@ describe("person runtime", () => {
 				),
 			).toEqual({ status: "held", reason: "max_unanswered" });
 			expect(gateCalls).toBe(2);
+		});
+	});
+
+	test("[curiosity] balance guard redirects after 2 steps without untriaged unknowns and does not wake [memory]", async () => {
+		await withEnv(async ({ dir, store, sandbox }) => {
+			let memoryCalls = 0;
+			let curiosityCalls = 0;
+			let knowledgeCalls = 0;
+			const mockLuna: LunaClient = {
+				async completeStructured(req) {
+					if (req.layer === "memory") {
+						memoryCalls++;
+						return {
+							value: {
+								summary: "初回",
+								upserts: [],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (req.layer === "think") {
+						return {
+							value: {
+								thought: "興味を広げたい",
+								userFocus: "",
+								nextAction: "curiosity",
+								targetInterestId: null,
+								targetKnowledgeUnknownId: null,
+								goal: "枝を増やす",
+							} as never,
+							usd: 0,
+						};
+					}
+					if (req.layer === "curiosity") {
+						curiosityCalls++;
+						return {
+							value: {
+								interpretation: "枝整理",
+								spawns: [],
+								updates: [],
+								knowledgeUnknownTriages: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					return {
+						value: {
+							reason: "",
+							drafts: [],
+							devProposal: null,
+						} as never,
+						usd: 0,
+					};
+				},
+				async completeTools(req) {
+					if (req.layer === "knowledge") knowledgeCalls++;
+					return { text: "ok", toolCalls: [], opaqueOutput: [], usd: 0 };
+				},
+				async webSearch() {
+					return { summary: "", sources: [] };
+				},
+			};
+
+			store.addMemory({
+				subject: "user",
+				origin: "user",
+				text: "既存の記憶",
+			});
+			const runtime = createPersonRuntime({
+				store,
+				sandbox,
+				luna: mockLuna,
+				config: defaultPersonConfig(dir),
+				emit: () => undefined,
+			});
+
+			// Step 1: [curiosity] runs; activitySeq stays 0 so [memory] is NOT woken on step 2.
+			await runtime.drive.step(new AbortController().signal);
+			expect(curiosityCalls).toBe(1);
+			expect(memoryCalls).toBe(0);
+
+			// Step 2: [curiosity] runs again; [memory] still skipped.
+			await runtime.drive.step(new AbortController().signal);
+			expect(curiosityCalls).toBe(2);
+			expect(memoryCalls).toBe(0);
+
+			// Step 3: redirected from [curiosity] to [knowledge].
+			await runtime.drive.step(new AbortController().signal);
+			expect(curiosityCalls).toBe(2);
+			expect(knowledgeCalls).toBe(1);
+		});
+	});
+
+	test("[memory] marks unanswered agent messages after last user turn", async () => {
+		await withEnv(async ({ dir, store, sandbox }) => {
+			store.appendChat({
+				role: "user",
+				text: "いいですよ",
+				at: 1_000,
+				refs: [],
+			});
+			store.appendChat({
+				role: "proactive",
+				text: "次の版で復帰時間指標も追加して進めてよいですか？",
+				at: 2_000,
+				refs: [],
+			});
+
+			let capturedPrompt = "";
+			const mockLuna: LunaClient = {
+				async completeStructured(req) {
+					if (req.layer === "memory") {
+						capturedPrompt = req.prompt;
+						return {
+							value: {
+								summary: "未返答の提案を承諾扱いしない",
+								upserts: [],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					return {
+						value: {
+							thought: "待機",
+							userFocus: "",
+							nextAction: "rest",
+							targetInterestId: null,
+							targetKnowledgeUnknownId: null,
+							goal: "",
+						} as never,
+						usd: 0,
+					};
+				},
+				async completeTools() {
+					return { text: "", toolCalls: [], opaqueOutput: [], usd: 0 };
+				},
+				async webSearch() {
+					return { summary: "", sources: [] };
+				},
+			};
+
+			const runtime = createPersonRuntime({
+				store,
+				sandbox,
+				luna: mockLuna,
+				config: defaultPersonConfig(dir),
+				emit: () => undefined,
+			});
+
+			await runtime.drive.step(new AbortController().signal);
+			const parsed = JSON.parse(capturedPrompt) as {
+				awaitingUserReply: boolean;
+				unansweredAgentMessagesAfterLastUser: {
+					turn: number;
+					role: string;
+					text: string;
+				}[];
+				recentChat: { turn: number; role: string }[];
+			};
+			expect(parsed.awaitingUserReply).toBe(true);
+			expect(parsed.recentChat.map((c) => c.turn)).toEqual([1, 2]);
+			expect(parsed.unansweredAgentMessagesAfterLastUser).toHaveLength(1);
+			expect(parsed.unansweredAgentMessagesAfterLastUser[0]?.role).toBe(
+				"proactive",
+			);
+			expect(parsed.unansweredAgentMessagesAfterLastUser[0]?.text).toContain(
+				"復帰時間指標",
+			);
+		});
+	});
+
+	test("[knowledge] editorial auto-splits bloated existing note and skip writes no note or post-knowledge [ask]", async () => {
+		await withEnv(async ({ dir, store, sandbox }) => {
+			const longBody = "あ".repeat(5_100);
+			store.writeWiki({
+				id: "giant-note",
+				title: "巨大なノート",
+				body: longBody,
+				origins: ["web"],
+			});
+
+			let stepIdx = 0;
+			let knowledgeCall = 0;
+			let askCalls = 0;
+			const events: DriveEvent[] = [];
+			const mockLuna: LunaClient = {
+				async completeStructured(req) {
+					if (req.layer === "think") {
+						stepIdx++;
+						return {
+							value: {
+								thought:
+									stepIdx === 1
+										? "肥大化ノートへの追記を試みる"
+										: "新しい情報があるか確認する",
+								userFocus: "",
+								nextAction: "knowledge",
+								targetInterestId: null,
+								targetKnowledgeUnknownId: null,
+								goal: "編集思考テスト",
+							} as never,
+							usd: 0,
+						};
+					}
+					if (req.layer === "ask") {
+						askCalls++;
+						return {
+							value: { reason: "", drafts: [], devProposal: null } as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_editorial"
+					) {
+						if (stepIdx === 1) {
+							return {
+								value: {
+									reflection:
+										"既存ノートへの追記を試すがガードで自動分割される",
+									decision: "update_existing",
+									reason: "同一トピックのつもりで追記",
+									targetWikiId: "giant-note",
+									newTopicId: "giant-note-split",
+									newTitle: "分割された補足ノート",
+									relatedWikiIds: [],
+									whatToInclude: ["新しい補足事実"],
+									whatToOmit: ["重複内容"],
+									newUnknowns: [],
+									resolvedUnknownIds: [],
+									dismissedUnknowns: [],
+								} as never,
+								usd: 0,
+							};
+						}
+						return {
+							value: {
+								reflection: "既存情報と重複するだけで新規価値なし",
+								decision: "skip",
+								reason: "重複のため書かない",
+								targetWikiId: null,
+								newTopicId: null,
+								newTitle: null,
+								relatedWikiIds: [],
+								whatToInclude: [],
+								whatToOmit: ["既出の一般論"],
+								newUnknowns: [],
+								resolvedUnknownIds: [],
+								dismissedUnknowns: [],
+							} as never,
+							usd: 0,
+						};
+					}
+					if (
+						req.layer === "knowledge" &&
+						req.schemaName === "knowledge_note_draft"
+					) {
+						return {
+							value: {
+								title: "巨大なノート",
+								summary: "新しい補足事実。",
+								body: "## 補足\n新しい補足事実。",
+								tags: [],
+								origins: ["web"],
+								refs: [],
+								openQuestions: [],
+								append: true,
+							} as never,
+							usd: 0,
+						};
+					}
+					return {
+						value: {
+							summary: "",
+							upserts: [],
+							newUnknowns: [],
+							resolvedUnknownIds: [],
+						} as never,
+						usd: 0,
+					};
+				},
+				async completeTools(req) {
+					if (req.layer === "knowledge") {
+						knowledgeCall++;
+						if (knowledgeCall === 1 || knowledgeCall === 3) {
+							return {
+								text: "",
+								toolCalls: [
+									{
+										id: `gs-${knowledgeCall}`,
+										name: "web_search",
+										arguments: JSON.stringify({
+											query:
+												knowledgeCall === 1
+													? "editorial split test query alpha"
+													: "editorial skip test query beta",
+										}),
+									},
+								],
+								opaqueOutput: [],
+								usd: 0,
+							};
+						}
+						return {
+							text: "収集完了",
+							toolCalls: [],
+							opaqueOutput: [],
+							usd: 0,
+						};
+					}
+					return { text: "", toolCalls: [], opaqueOutput: [], usd: 0 };
+				},
+				async webSearch() {
+					return { summary: "ok", sources: [] };
+				},
+			};
+
+			const runtime = createPersonRuntime({
+				store,
+				sandbox,
+				luna: mockLuna,
+				config: defaultPersonConfig(dir),
+				emit: (ev) => events.push(ev),
+			});
+
+			// Step 1: guard blocks bloated append -> auto-splits into a linked new note.
+			await runtime.drive.step(new AbortController().signal);
+			expect(
+				events.some(
+					(e) =>
+						e.type === "drive_tool" &&
+						e.name === "wiki_write" &&
+						e.blocked === true &&
+						e.summary.includes("wiki_too_long_for_append"),
+				),
+			).toBe(true);
+			expect(store.readWiki("giant-note")?.body.length).toBe(5_100);
+			expect(store.readWiki("giant-note-split")?.refs).toContain(
+				"wiki:giant-note",
+			);
+			expect(askCalls).toBe(1);
+
+			// Step 2: editorial decision "skip" writes no Wiki note and does NOT chain [ask].
+			const wikiCountBeforeSkip = store.listWiki().length;
+			await runtime.drive.step(new AbortController().signal);
+			expect(store.listWiki().length).toBe(wikiCountBeforeSkip);
+			expect(askCalls).toBe(1);
 		});
 	});
 });

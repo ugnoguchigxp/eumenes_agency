@@ -1,3 +1,5 @@
+import { interestContext } from "./interests.ts";
+import { authorized } from "../approval.ts";
 import type { LunaClient } from "../luna.ts";
 import type { PersonStore } from "../store.ts";
 import {
@@ -6,6 +8,7 @@ import {
 	type InterestNode,
 	type KnowledgeUnknown,
 	type PersonConfig,
+	type Research,
 	type ThinkDecisionOutput,
 } from "../types.ts";
 
@@ -20,12 +23,16 @@ export async function runThinkPhase(input: {
 	readonly recentActions: readonly string[];
 	readonly recentStageMix?: Readonly<Record<string, number>>;
 	readonly unansweredProactive?: number;
+	readonly askPressure?: boolean;
 	readonly sandboxFiles?: readonly string[];
+	readonly workspace?: string;
 	readonly emit: (event: DriveEvent) => void;
 	readonly signal: AbortSignal;
 	readonly now: () => number;
 }): Promise<{
 	readonly decision: ThinkDecisionOutput;
+	readonly simpleSpeech: boolean;
+	readonly research?: Research;
 	readonly targetInterest: InterestNode | null;
 	readonly targetKnowledgeUnknown: KnowledgeUnknown | null;
 }> {
@@ -39,6 +46,7 @@ export async function runThinkPhase(input: {
 	const unread = input.store.unreadFeedItems(6);
 	const openAsks = input.store.draftAsks();
 	const proposals = input.store.listDevProposals();
+	const waiting = input.store.openQuestion();
 	const openUnknowns = input.store.openUnknowns(6);
 	const openKnowledge = input.store.wikiWithOpenQuestions(6);
 	const untriagedKnowledgeUnknowns = input.store
@@ -66,6 +74,22 @@ export async function runThinkPhase(input: {
 		).length,
 	};
 
+	const runnable = input.store
+		.research()
+		.filter((r) => r.userTurnId && (r.waitUntil ?? 0) <= t);
+	const query =
+		runnable[0]?.goal ??
+		[...chat].reverse().find((m) => m.role === "user")?.text ??
+		pursueKnowledgeUnknowns[0]?.question;
+	const priorResearch = query
+		? input.store
+				.searchMemories(query, 6, "self")
+				.filter((m) => m.wiki)
+				.slice(0, 3)
+		: [];
+	const taskSchema = runnable.length
+		? (await import("../research.ts")).think
+		: null;
 	const res = await input.luna.completeStructured(
 		{
 			layer: "think",
@@ -75,16 +99,36 @@ export async function runThinkPhase(input: {
 				"自分自身のこと（selfMemories）と、ユーザーのこと（userMemories・最近の会話）の両方を軸に、今いちばん意味のある次の一手を1つだけ選びます。",
 				"",
 				"【重要な判断基準】",
-				"- 自分の技術テーマだけに閉じこもらないでください。openUserUnknowns がある場合や userMemories が少ないときは、ask で自然に聞きに行くか curiosity で user/bridge の枝を広げます。",
+				...(taskSchema
+					? [
+							"引き受けた research のうち進められるものを優先候補に含める。続けるなら knowledge と対応する targetResearchId を選ぶ。自由な探索・休憩のときは null。",
+						]
+					: []),
+				"この1ターンで発言か行動に移る。自分の興味も大切にし、同じ相談・問い直し・メモのためのメモを繰り返さない。過去の調査を踏まえ、確かめられることを先に自分で確かめる。",
+				"手元の表・資料から分かることは、許可や基準を尋ねる前に knowledge で実際に読んで比較する。読み取りに許可は不要。既知の結論を再調査するのは、新しい情報や疑問があるときだけ。",
+				"単純な話しかけは ask と同時に speech にそのまま届ける自然な一言を作る。question は相手の話を一歩広げる具体的な一問、share は返答不要。好みを勝手に決めたり、選択肢を押し付けたり、断られた話題を持ち出したりしない。文脈にある根拠のIDだけを refs に入れる。相手の関心・直前の会話・返事待ちを考慮し、過去の発話を繰り返さない。",
+				"開発・許可・提案・正式報告・慎重な判断を要する内容を speech に入れない。複雑な ask と ask 以外では speech は null。",
+				...(input.askPressure
+					? [
+							"直近の問いかけはまだ進展していない。新しい材料がなければ問い直さず、具体的な調査、興味の更新、承認済みの作業、または休憩を選ぶ。",
+						]
+					: []),
 				"- curiosity / knowledge / ask / dev / rest のバランスを保ちます。knowledge が全体の4〜5割を超えないよう、調べっぱなしにせず評価・問い立て・共有・休憩を混ぜます。",
+				"- 新しい調査や会話がないまま curiosity を連続で回しません。ユーザーが新しく挙げたプロジェクトや話題にまだ専用 Wiki ノートがない場合は、knowledge で簡潔な独立ノートを残すのを優先します。",
 				"- knowledgeUnknowns.untriaged（読んで新しく登録された未知）があるときは、まず curiosity を選んで pursue（深掘り）か dismiss（取るに足りないので閉じて別の話題へ移る）かを評価します。",
 				"- knowledge を選ぶときは、すでに肥大化した Wiki ノート（bodyChars > 5000）を延々掘り続けず、knowledgeUnknowns.pursue（targetKnowledgeUnknownId を指定）や新しい論点を狙います。",
 				"- sandboxFiles に既存プロトタイプがあり、次の小さな検証・パラメータ比較が自然に見えるときは、ask で devProposal を出してユーザー許可を求めて構いません。",
-				"- unansweredProactive >= 1 で openAsks も残っているときは、ユーザーの思考を追い越さないよう curiosity か rest を優先します。",
+				...(waiting
+					? [
+							"返事待ちの質問があります。別の問いの探索や発見の共有は続けられます。質問は重ねません。",
+						]
+					: [
+							"- unansweredProactive >= 1 で openAsks も残っているときは、ユーザーの思考を追い越さないよう curiosity か rest を優先します。",
+						]),
 				"- openKnowledgeQuestions（Wiki に残っている未解決の疑問）があれば、knowledge の具体的な宿題として扱います。",
 				"- nextAction の選択肢:",
 				"  - curiosity: user / self / bridge（両方の交差点）の記憶やニュースから新しい興味を見つけ・解釈し、興味ツリーを更新する",
-				"  - knowledge: 特定の興味について Web 検索・記事閲覧・フィード確認・Wiki 記録を行う（コード実行は不可）",
+				"  - knowledge: まず手元の資料や既存の調査記録を読み、不足分だけ外部照合し、発見を記録する（コード実行は不可）",
 				"  - ask: ユーザーをもっと知るための質問・先回りのリクエスト案・面白い発見・開発提案（propose_development）を事前作成する",
 				"  - dev: approved の開発提案がある場合のみ、サンドボックスで実装・実行する（approved が0件のときは選んでも ask に戻されます）",
 				"  - rest: 今は十分な整理ができたので一休みする",
@@ -93,11 +137,23 @@ export async function runThinkPhase(input: {
 			prompt: JSON.stringify(
 				{
 					now: new Date(t).toISOString(),
+					...(priorResearch.length ? { priorResearch } : {}),
+					...(taskSchema
+						? {
+								research: runnable.map(({ id, goal, next }) => ({
+									id,
+									goal,
+									next,
+								})),
+							}
+						: {}),
 					userMemories: userMems.map((m) => ({
+						id: m.id,
 						origin: m.origin,
 						text: m.text,
 					})),
 					selfMemories: selfMems.map((m) => ({
+						id: m.id,
 						origin: m.origin,
 						text: m.text,
 					})),
@@ -134,19 +190,12 @@ export async function runThinkPhase(input: {
 					unansweredProactive: input.unansweredProactive ?? 0,
 					sandboxFiles: (input.sandboxFiles ?? []).slice(0, 12),
 					recentChat: chat.map((c) => ({
+						id: c.id,
 						role: c.role,
 						text: c.text.slice(0, 260),
 					})),
 					interestAxisCounts: axisCounts,
-					interests: interests.slice(-14).map((i) => ({
-						id: i.id,
-						axis: i.axis,
-						status: i.status,
-						topic: i.topic,
-						why: i.why,
-						steps: i.steps,
-						staleSteps: i.staleSteps,
-					})),
+					interests: interestContext(interests, 14),
 					wiki: wiki.map((w, idx) => ({
 						id: w.id,
 						title: w.title,
@@ -168,7 +217,9 @@ export async function runThinkPhase(input: {
 					})),
 					devProposals: {
 						approved: proposals
-							.filter((p) => p.status === "approved")
+							.filter((p) =>
+								authorized(p, input.workspace ?? input.store.sandboxDir, t),
+							)
 							.map((p) => ({ id: p.id, title: p.title })),
 						pending: proposals
 							.filter((p) => p.status === "pending")
@@ -179,14 +230,19 @@ export async function runThinkPhase(input: {
 				null,
 				2,
 			),
-			schema: thinkDecisionSchema,
+			schema: taskSchema ?? thinkDecisionSchema,
 			schemaName: "think_decision",
 			maxOutputTokens: 600,
 		},
 		input.signal,
 	);
 
+	input.signal.throwIfAborted();
 	const decision = res.value;
+	const research =
+		decision.nextAction === "knowledge" && "targetResearchId" in decision
+			? runnable.find((r) => r.id === decision.targetResearchId)
+			: undefined;
 	const targetInterest = decision.targetInterestId
 		? input.store.getInterest(decision.targetInterestId)
 		: null;
@@ -207,5 +263,22 @@ export async function runThinkPhase(input: {
 		stage: "think",
 		summary: `→ [${decision.nextAction}]${decision.goal ? ` ${decision.goal.slice(0, 70)}` : ""}`,
 	});
-	return { decision, targetInterest, targetKnowledgeUnknown };
+	// Only references that were in Think's context qualify for the quick
+	// path. Unknown or ambiguous sources need the full gate.
+	const simpleSpeech =
+		!!decision.speech &&
+		!proposals.some((p) => p.status === "pending" || p.status === "approved") &&
+		!runnable.length &&
+		decision.speech.refs.every((ref) =>
+			[chat, userMems, selfMems, priorResearch].some((rows) =>
+				rows.some((r) => r.id === ref),
+			),
+		);
+	return {
+		decision,
+		simpleSpeech,
+		targetInterest,
+		targetKnowledgeUnknown,
+		...(research ? { research } : {}),
+	};
 }

@@ -237,6 +237,8 @@ function formatEvent(ev: DriveEvent, quietDrive: boolean): string | null {
 				: dim(
 						`[ask] +${ev.kind}: ${clean(ev.topic)} — ${clean(ev.text.slice(0, 70))}`,
 					);
+		case "user_turn_end":
+			return `${cyan("JARVIS>")} ${clean(ev.reply)}`;
 		case "ask_spoken":
 			return `${cyan("JARVIS>")} ${clean(ev.utterance)}`;
 		case "ask_held":
@@ -726,8 +728,7 @@ async function main() {
 			continue;
 		}
 		try {
-			const reply = await runtime.submitUserMessage(trimmed);
-			writeLine(`${cyan("JARVIS>")} ${clean(reply)}`);
+			await runtime.submitUserMessage(trimmed);
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
 			writeLine(yellow(`[error] ${clean(msg)}`));
