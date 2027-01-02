@@ -13,6 +13,7 @@ import type {
 	DriveStage,
 	DriveStatus,
 	PersonConfig,
+	Research,
 } from "./types.ts";
 import { pollFeeds, type FetchLike } from "./web.ts";
 
@@ -29,6 +30,40 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 		};
 		signal.addEventListener("abort", onAbort, { once: true });
 	});
+}
+
+// A deadline that passed during this step was not visible to its Think.
+// A previously due, unselected task must not create a zero-delay loop.
+export function scheduleThink(
+	now: number,
+	started: number,
+	seconds: number | undefined,
+	fixedMs: number | null,
+	tasks: readonly Research[],
+) {
+	const delay =
+		fixedMs ??
+		(seconds !== undefined &&
+		Number.isInteger(seconds) &&
+		seconds >= 1 &&
+		seconds <= 86400
+			? seconds * 1000
+			: 8000);
+	let nextThinkAt = now + delay;
+	let source: "research" | "think" | "fixed" =
+		fixedMs === null ? "think" : "fixed";
+	for (const task of tasks) {
+		if (
+			task.userTurnId &&
+			task.waitUntil !== undefined &&
+			task.waitUntil > started &&
+			task.waitUntil < nextThinkAt
+		) {
+			nextThinkAt = Math.max(now, task.waitUntil);
+			source = "research";
+		}
+	}
+	return { nextThinkAt, source };
 }
 
 export interface PersonRuntime {
@@ -101,6 +136,8 @@ export function createPersonRuntime(input: {
 	let announcedFindingWait: string | undefined;
 	let lastStage: DriveStage | null = null;
 	let lastStepAt: number | null = null;
+	let nextThinkAt: number | null = null;
+	let wakeGeneration = 0;
 	let lastThought: string | null = null;
 	let lastUserFocus: string | null = null;
 	let lastInterestTopic: string | null = null;
@@ -116,6 +153,8 @@ export function createPersonRuntime(input: {
 	let foregroundChain: Promise<unknown> = Promise.resolve();
 
 	const wakeLoop = () => {
+		nextThinkAt = null;
+		wakeGeneration++;
 		const fn = wakeResolve;
 		wakeResolve = null;
 		fn?.();
@@ -261,6 +300,7 @@ export function createPersonRuntime(input: {
 		running: driveRunning,
 		lastStage,
 		lastStepAt,
+		nextThinkAt,
 		lastThought,
 		lastUserFocus,
 		lastInterestTopic,
@@ -315,7 +355,10 @@ export function createPersonRuntime(input: {
 
 	const pollFeedsNow = async (): Promise<number> => {
 		const feeds = input.store.listFeeds();
-		if (feeds.length === 0) return 0;
+		if (feeds.length === 0) {
+			lastFeedPollAt = now();
+			return 0;
+		}
 		const signal = lifeAbort?.signal ?? new AbortController().signal;
 		const t = now();
 		lastFeedPollAt = t;
@@ -498,17 +541,45 @@ export function createPersonRuntime(input: {
 
 			if (signal.aborted || paused || foregroundBusy) continue;
 
+			// Feed checks do not spend a Think call or shorten a planned rest.
+			if (nextThinkAt !== null && nextThinkAt > now()) {
+				const feedIn = lastFeedPollAt + input.config.feedIntervalMs - now();
+				await waitWakeOrTimeout(
+					Math.min(nextThinkAt - now(), feedIn > 0 ? feedIn : Infinity),
+					signal,
+				);
+				continue;
+			}
+			nextThinkAt = null;
+			const generation = wakeGeneration;
+			const startedAt = now();
 			const ac = new AbortController();
 			driveAbort = ac;
 			const onLifeAbort = () => ac.abort();
 			signal.addEventListener("abort", onLifeAbort, { once: true });
 
 			driveRunning = true;
-			let rested = false;
 			try {
 				const res = await drive.step(ac.signal);
-				rested = res.rested;
+				if (
+					signal.aborted ||
+					ac.signal.aborted ||
+					res.aborted ||
+					generation !== wakeGeneration
+				)
+					continue;
 				lastStepAt = now();
+				const planned = scheduleThink(
+					lastStepAt,
+					startedAt,
+					res.nextThinkInSec,
+					input.config.stepDelayMs,
+					input.store.research(),
+				);
+				nextThinkAt = planned.nextThinkAt;
+				emit({ type: "drive_scheduled", at: lastStepAt, ...planned });
+				if (planned.nextThinkAt <= lastStepAt)
+					await waitWakeOrTimeout(0, signal);
 				lastError = null;
 				errorStreak = 0;
 			} catch (error) {
@@ -538,20 +609,6 @@ export function createPersonRuntime(input: {
 				if (driveAbort === ac) driveAbort = null;
 				signal.removeEventListener("abort", onLifeAbort);
 			}
-
-			if (signal.aborted || paused || foregroundBusy) continue;
-			let nextWaitMs = input.config.stepDelayMs;
-			if (input.config.stepDelayMs > 0) {
-				if (rested) {
-					nextWaitMs = Math.min(
-						60_000,
-						Math.max(input.config.stepDelayMs * 3, 20_000),
-					);
-				} else if (unansweredProactive >= 1) {
-					nextWaitMs = Math.min(60_000, input.config.stepDelayMs * 2);
-				}
-			}
-			await waitWakeOrTimeout(nextWaitMs, signal);
 		}
 	};
 
@@ -585,7 +642,7 @@ export function createPersonRuntime(input: {
 						text.trim().length >= 4 ||
 						input.store.recentChat(1)[0]?.resolution?.status === "answered")
 				)
-					drive.memory.afterReply();
+					drive.memory.afterCommit();
 				return res.reply;
 			} finally {
 				foregroundBusy = false;

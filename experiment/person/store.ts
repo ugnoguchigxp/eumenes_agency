@@ -9,6 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { createExperienceBook, experienceStateSchema } from "./experience.ts";
 import { createMemoryIndex } from "./memory-index.ts";
 import { rankByRelevance, textSimilarity } from "./search.ts";
 import {
@@ -189,6 +190,10 @@ function normalizeMemory(
 		id: raw.id,
 		at: typeof raw.at === "number" ? raw.at : 0,
 		subject,
+		...(subject === "user" &&
+		(raw.kind === "suggestion" || raw.kind === "preference")
+			? { kind: raw.kind }
+			: {}),
 		origin,
 		text: raw.text,
 		...(raw.wiki &&
@@ -328,6 +333,7 @@ export interface PersonStore {
 	readonly dataDir: string;
 	readonly sandboxDir: string;
 	readonly wikiDir: string;
+	readonly experience: ReturnType<typeof createExperienceBook>;
 	// Memory
 	readonly memoryRevision: number;
 	readonly wikiRevision: number;
@@ -350,6 +356,7 @@ export interface PersonStore {
 		at?: number;
 	}): { readonly entry: MemoryEntry; readonly created: boolean };
 	upsertMemory(input: {
+		kind?: MemoryEntry["kind"];
 		subject?: MemorySubject;
 		origin: Origin;
 		text: string;
@@ -485,6 +492,7 @@ export interface PersonStore {
 	markFeedsRead(ids: readonly string[]): void;
 	// Only active research and one interrupted investigation are retained.
 	research(): readonly Research[];
+	researchForPrompt(): readonly Research[];
 	saveResearch(items: readonly Research[]): void;
 	// Dev Proposals
 	listDevProposals(): DevProposal[];
@@ -689,21 +697,35 @@ export function createPersonStore(
 		const refs = blockedRefs();
 		const asks = loadAsks();
 		let changed = false;
+		const reopen = new Map<string, Research>();
 		for (const [i, a] of asks.entries()) {
-			if (
-				a.status === "draft" &&
-				!a.report &&
-				a.refs.some((ref) => refs.has(ref))
-			) {
-				asks[i] = {
-					...a,
-					status: "dropped",
-					decisionReason: "source_withdrawn",
-					updatedAt: now(),
-				};
-				changed = true;
+			if (a.status !== "draft") continue;
+			if (a.report) {
+				// Recheck the same promise without replaying a withdrawn result.
+				if (!a.request?.localRefs?.some(unavailable)) continue;
+				const { localRefs: _localRefs, ...request } = a.request;
+				reopen.set(request.id, request);
+			} else if (!a.refs.some((ref) => refs.has(ref))) {
+				// The version gate handles revised findings. A still-current note
+				// can independently lose its underlying memory.
+				if (!a.finding) continue;
+				const pointer = `wiki:${a.finding.id}@${a.finding.revision}`;
+				if (refs.has(pointer) || !unavailable(pointer)) continue;
 			}
+
+			asks[i] = {
+				...a,
+				status: "dropped",
+				decisionReason: "source_withdrawn",
+				updatedAt: now(),
+			};
+			changed = true;
 		}
+		if (reopen.size)
+			store.saveResearch([
+				...store.research().filter((r) => !reopen.has(r.id)),
+				...reopen.values(),
+			]);
 		if (changed) saveAsks(asks);
 	};
 
@@ -766,6 +788,84 @@ export function createPersonStore(
 	};
 
 	let recovered = false;
+	let experienceAsks: readonly AskDraft[] | undefined;
+	const experiencePath = join(root, "experiences.json");
+	// Experience storage is optional. Keep the live session usable if the
+	// snapshot is unreadable, and never overwrite an unrecognized snapshot.
+	let experienceReadOnly = false;
+	function experienceError(operation: "read" | "write", error: unknown) {
+		experienceReadOnly = true;
+		console.warn(
+			`[memory] experiences.json の${operation === "read" ? "読込" : "保存"}に失敗しました。以降の経験はこのセッション内のみ保持します (${error instanceof Error ? error.name : "error"})`,
+		);
+	}
+	// Cache recently written or checked revisions without their note bodies.
+	// A cold lookup for two results must not read the whole Wiki.
+	const wikiVersions = new Map<
+		string,
+		Pick<WikiNote, "revision" | "refs"> | null
+	>();
+	function rememberVersion(
+		key: string,
+		note: Pick<WikiNote, "revision" | "refs"> | null,
+	) {
+		if (wikiVersions.size >= 256 && !wikiVersions.has(key))
+			wikiVersions.delete(wikiVersions.keys().next().value!);
+		wikiVersions.set(
+			key,
+			note ? { revision: note.revision ?? "legacy", refs: note.refs } : null,
+		);
+	}
+	const unavailable = (id: string) => {
+		const blocked = blockedRefs();
+		if (blocked.has(id)) return true;
+		if (!id.startsWith("wiki:") || !id.includes("@")) return false;
+		const key = id.slice(5, id.lastIndexOf("@"));
+		let version = wikiVersions.get(key);
+		if (version === undefined) {
+			if (safeWikiId(key) !== key) return true;
+			try {
+				const note = wikiSnapshot
+					? wikiSnapshot.find((n) => n.id === key)
+					: parseWikiFile(
+							key,
+							readFileSync(join(wikiDir, `${key}.md`), "utf8"),
+						);
+				version = note?.id === key ? note : null;
+			} catch {
+				version = null;
+			}
+			rememberVersion(key, version);
+		}
+		return (
+			!version ||
+			id !== `wiki:${key}@${version.revision ?? "legacy"}` ||
+			version.refs.some((r) => blocked.has(r))
+		);
+	};
+	const experience = createExperienceBook({
+		read: () => {
+			try {
+				if (existsSync(experiencePath))
+					return experienceStateSchema.parse(
+						JSON.parse(readFileSync(experiencePath, "utf8")),
+					);
+			} catch (error) {
+				experienceError("read", error);
+			}
+			return { rows: [], insights: [] };
+		},
+		write: (state) => {
+			if (experienceReadOnly) return;
+			try {
+				writeJsonAtomic(experiencePath, state);
+			} catch (error) {
+				experienceError("write", error);
+			}
+		},
+		suppressed: unavailable,
+		asks: () => (experienceAsks ??= loadAsks()),
+	});
 	let pending: AskDraft[] | undefined;
 	const loadAsks = () => {
 		const items = readJsonOr<AskDraft[]>(asksPath, []);
@@ -783,16 +883,17 @@ export function createPersonStore(
 		return items;
 	};
 	const saveAsks = (items: readonly AskDraft[]) => {
+		experienceAsks = undefined;
 		pending = undefined;
-		writeJsonAtomic(
-			asksPath,
-			items.filter(
-				(a, i) =>
-					i >= items.length - MAX_ASKS ||
-					a.status === "draft" ||
-					a.status === "sending",
-			),
+		const kept = items.filter(
+			(a, i) =>
+				i >= items.length - MAX_ASKS ||
+				a.status === "draft" ||
+				a.status === "sending",
 		);
+		if (kept.length !== items.length)
+			experience.retainDeliveries(items.slice(0, -MAX_ASKS));
+		writeJsonAtomic(asksPath, kept);
 		speechRevision++;
 	};
 
@@ -880,6 +981,7 @@ export function createPersonStore(
 	};
 
 	const insertMemory = (input: {
+		kind?: MemoryEntry["kind"];
 		subject?: MemorySubject;
 		origin: Origin;
 		text: string;
@@ -900,6 +1002,7 @@ export function createPersonStore(
 			id: `mem-${crypto.randomUUID().slice(0, 8)}`,
 			at: input.at ?? now(),
 			subject,
+			...(subject === "user" && input.kind ? { kind: input.kind } : {}),
 			origin: input.origin,
 			text: trimmed,
 			tags: [
@@ -978,8 +1081,9 @@ export function createPersonStore(
 		return { node, created: true };
 	};
 
-	return {
+	const store: PersonStore = {
 		dataDir: root,
+		experience,
 		consolidatedUserId() {
 			const cursor = readJsonOr<unknown>(cursorPath, null);
 			return typeof cursor === "string" ? cursor : null;
@@ -1076,6 +1180,7 @@ export function createPersonStore(
 					id: `mem-${crypto.randomUUID().slice(0, 8)}`,
 					at: input.at ?? now(),
 					subject,
+					...(subject === "user" && input.kind ? { kind: input.kind } : {}),
 					origin: input.origin,
 					text: trimmed,
 					...(nextKey ? { key: nextKey } : {}),
@@ -1097,6 +1202,7 @@ export function createPersonStore(
 					id: `mem-${crypto.randomUUID().slice(0, 8)}`,
 					at: input.at ?? now(),
 					subject,
+					...(subject === "user" && input.kind ? { kind: input.kind } : {}),
 					origin: input.origin,
 					text: trimmed,
 					key: input.key,
@@ -1252,7 +1358,7 @@ export function createPersonStore(
 		},
 
 		isSuppressed(ref) {
-			return blockedRefs().has(ref);
+			return unavailable(ref);
 		},
 		forgetMemories(queryOrId, turnId) {
 			const q = queryOrId.trim().toLowerCase();
@@ -1286,7 +1392,9 @@ export function createPersonStore(
 					next.filter((row, i) => i < rows.length || row.forgotten),
 				);
 			}
-			return count;
+			const forgottenExperiences = experience.forget(q);
+			if (forgottenExperiences) memoryRevision++;
+			return count + forgottenExperiences;
 		},
 
 		recentMemories(limit = 12) {
@@ -1437,6 +1545,7 @@ export function createPersonStore(
 			writeFileSync(tmp, formatWikiFile(note), "utf8");
 			renameSync(tmp, path);
 			wikiSnapshot = undefined;
+			rememberVersion(id, note);
 			recordWiki(note, prev, input.lookup);
 			wikiRevision++;
 			// A promised result whose source changed goes back to the same
@@ -1448,7 +1557,11 @@ export function createPersonStore(
 					a.request
 						? [
 								{
-									...a.request,
+									id: a.request.id,
+									goal: a.request.goal,
+									...(a.request.userTurnId
+										? { userTurnId: a.request.userTurnId }
+										: {}),
 									next: `Wiki ${id} が改訂されたので、現在の根拠で結論を再確認する`,
 								},
 							]
@@ -1597,6 +1710,30 @@ export function createPersonStore(
 
 		research() {
 			return (research ??= readJsonOr<Research[]>(researchPath, []));
+		},
+		researchForPrompt() {
+			const current = this.research();
+			if (!current.length) return current;
+			const clean = current.map((task) => {
+				if (!task.evidence?.length && !task.localRefs?.length) return task;
+				// Old local snippets without provenance cannot be validated after restart.
+				const evidence = (task.evidence ?? []).filter((e) =>
+					e.localRefs?.length
+						? !e.localRefs.some(unavailable)
+						: e.tool !== "memory_search" && e.tool !== "wiki_read",
+				);
+				if (
+					evidence.length === (task.evidence?.length ?? 0) &&
+					!task.localRefs?.some(unavailable)
+				)
+					return task;
+				// The previous plan can itself quote the withdrawn evidence.
+				const { next: _next, localRefs: _localRefs, ...base } = task;
+				return { ...base, evidence };
+			});
+			// Keep settlement and interruption checks on the same task identity.
+			if (clean.some((r, i) => r !== current[i])) this.saveResearch(clean);
+			return this.research();
 		},
 		saveResearch(items) {
 			writeJsonAtomic(researchPath, items);
@@ -1879,4 +2016,5 @@ export function createPersonStore(
 			};
 		},
 	};
+	return store;
 }

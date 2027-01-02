@@ -45,6 +45,7 @@ export interface MemoryEntry {
 	readonly id: string;
 	readonly at: number;
 	readonly subject: MemorySubject;
+	readonly kind?: "preference" | "suggestion";
 	readonly origin: Origin;
 	readonly text: string;
 	readonly key?: string;
@@ -109,6 +110,8 @@ export interface Research {
 	readonly userTurnId?: string;
 	readonly waitUntil?: number;
 	readonly next?: string;
+	// The plan may rely on sources outside the last four retained snippets.
+	readonly localRefs?: readonly string[];
 	readonly evidence?: readonly GatheredEvidence[];
 }
 
@@ -116,6 +119,8 @@ export interface GatheredEvidence {
 	readonly tool: string;
 	readonly summary: string;
 	readonly snippet: string;
+	// Withdrawal dependencies are distinct from external corroboration.
+	readonly localRefs?: readonly string[];
 	readonly sources?: readonly string[];
 }
 
@@ -219,7 +224,7 @@ export interface AskDraft {
 	readonly proposalId?: string;
 	readonly finding?: Finding;
 	readonly report?: ReportRef;
-	readonly request?: Pick<Research, "id" | "goal" | "userTurnId">;
+	readonly request?: Pick<Research, "id" | "goal" | "userTurnId" | "localRefs">;
 	readonly status: "draft" | "sending" | "spoken" | "dropped";
 	readonly holds?: number;
 	readonly decisionReason?: string;
@@ -267,7 +272,7 @@ export interface PersonConfig {
 	readonly maxUsd: number;
 	readonly speakIntervalSec: number;
 	readonly maxUnanswered: number;
-	readonly stepDelayMs: number;
+	readonly stepDelayMs: number | null;
 	readonly feedIntervalMs: number;
 	readonly quietDrive: boolean;
 	readonly maxDriveToolRounds: number;
@@ -281,7 +286,7 @@ export const defaultPersonConfig = (dataDir: string): PersonConfig => ({
 	maxUsd: 100,
 	speakIntervalSec: 25,
 	maxUnanswered: 2,
-	stepDelayMs: 8_000,
+	stepDelayMs: null,
 	feedIntervalMs: 10 * 60_000,
 	quietDrive: false,
 	maxDriveToolRounds: 4,
@@ -321,6 +326,12 @@ export type DriveEvent =
 			readonly rested: boolean;
 			readonly aborted: boolean;
 			readonly rounds: number;
+	  }
+	| {
+			readonly type: "drive_scheduled";
+			readonly at: number;
+			readonly nextThinkAt: number;
+			readonly source: "think" | "fixed" | "research";
 	  }
 	| {
 			readonly type: "drive_error";
@@ -441,18 +452,32 @@ export type DriveEvent =
 
 // ---- Structured Output Schemas (OpenAI strict mode: use .nullable(), not .optional()) ----
 
+// Only a user statement can supply a preference or suggestion. Constrain
+// these combinations at generation time so valid suggestions are not lost.
+const memoryFields = {
+	text: z.string().min(1).max(300),
+	replaceId: z.string().nullable(),
+	tags: z.array(z.string().min(1).max(40)).max(5),
+	refs: z.array(z.string().min(1).max(160)).max(5),
+};
 export const memoryConsolidationSchema = z.strictObject({
 	summary: z.string(),
 	upserts: z
 		.array(
-			z.strictObject({
-				subject: z.enum(memorySubjects),
-				origin: z.enum(origins),
-				text: z.string().min(1).max(300),
-				replaceId: z.string().nullable(),
-				tags: z.array(z.string().min(1).max(40)).max(5),
-				refs: z.array(z.string().min(1).max(160)).max(5),
-			}),
+			z.union([
+				z.strictObject({
+					subject: z.literal("user"),
+					kind: z.enum(["preference", "suggestion"]).nullable().prefault(null),
+					origin: z.literal("user"),
+					...memoryFields,
+				}),
+				z.strictObject({
+					subject: z.literal("self"),
+					kind: z.null().prefault(null),
+					origin: z.enum(origins),
+					...memoryFields,
+				}),
+			]),
 		)
 		.max(6),
 	newUnknowns: z
@@ -471,6 +496,12 @@ export type MemoryConsolidationOutput = z.infer<
 >;
 
 export const thinkDecisionSchema = z.strictObject({
+	// Defaults support replaying decisions produced before scheduling existed.
+	nextThinkInSec: z.number().int().min(1).max(86400).prefault(8),
+	initiative: z
+		.enum(["self", "suggestion", "request"])
+		.nullable()
+		.default(null),
 	// Existing saved decisions without speech continue down the specialist path.
 	speech: z
 		.strictObject({
@@ -533,6 +564,7 @@ export const curiosityOutputSchema = z.strictObject({
 export type CuriosityOutput = z.infer<typeof curiosityOutputSchema>;
 
 export const knowledgeEditorialSchema = z.strictObject({
+	advanced: z.boolean().prefault(false),
 	reflection: z.string().min(1).max(400),
 	decision: z.enum(["new_note", "update_existing", "skip"]),
 	reason: z.string().min(1).max(300),
@@ -630,6 +662,7 @@ export interface DriveStatus {
 	readonly running: boolean;
 	readonly lastStage: DriveStage | null;
 	readonly lastStepAt: number | null;
+	readonly nextThinkAt: number | null;
 	readonly lastThought: string | null;
 	readonly lastUserFocus: string | null;
 	readonly lastInterestTopic: string | null;

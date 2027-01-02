@@ -91,6 +91,7 @@ export async function runAskPhase(input: {
 						: null,
 					userMemories: userMems.map((m) => ({
 						id: m.id,
+						kind: m.kind,
 						origin: m.origin,
 						text: m.text,
 					})),

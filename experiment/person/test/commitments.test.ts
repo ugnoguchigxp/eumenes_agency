@@ -81,6 +81,8 @@ function fixture(
 			refs: string[];
 		},
 		thinkPrompt: "",
+		interestId: null as string | null,
+		initiative: null as string | null,
 		taskId: null as string | null,
 		tools: async (_r: ToolTurnRequest) => done(),
 		gate: async (_prompt: string): Promise<unknown> => {
@@ -114,7 +116,8 @@ function fixture(
 								userFocus: "",
 								nextAction: state.next,
 								speech: state.speech,
-								targetInterestId: null,
+								targetInterestId: state.interestId,
+								initiative: state.initiative,
 								targetKnowledgeUnknownId: null,
 								goal: "地図",
 								...(r.prompt.includes('"research"')
@@ -1350,4 +1353,405 @@ test("a queued result is spoken before a later question, and does not start anot
 	});
 	expect(store.draftAsks().map((d) => d.id)).toEqual([question.id]);
 	expect(events.filter((e) => e.type === "ask_dropped")).toEqual([]);
+});
+
+test("an editorial rewrite is not a learning step, and a suggested topic stays a suggestion after restart", async () => {
+	const { state, store, runtime, dir } = fixture();
+	const { node } = store.seedInterest("地図", "流路");
+	state.next = "knowledge";
+	state.initiative = "suggestion";
+	state.interestId = node.id;
+	let n = 0;
+	state.tools = async () =>
+		n++ === 0 ? tool("web_search", { query: "旧河川図" }) : done();
+	state.stage = (name) =>
+		name === "knowledge_editorial"
+			? { ...edit, advanced: false }
+			: { ...note, share: "旧図の記録を整理しました。" };
+	await runtime.drive.step(controller().signal);
+	expect(store.readWiki("river")).not.toBeNull();
+	expect(store.getInterest(node.id)?.staleSteps).toBe(1);
+	const next = createPersonStore(dir);
+	expect(next.experience.context("地図")?.experiences[0]).toMatchObject({
+		initiative: "suggestion",
+		action: "knowledge",
+		outcome: "unchanged",
+		delivery: "draft",
+	});
+	expect(next.experience.reviewBatch()).toBeUndefined();
+	await runtime.stop();
+});
+
+test("a requested investigation keeps its actual origin, timing and remaining question", async () => {
+	const { store, runtime, state } = fixture();
+	const user = store.appendChat({
+		role: "user",
+		text: "地図を調べて",
+		at: state.time,
+		refs: [],
+	});
+	store.saveResearch([{ id: "r", userTurnId: user.id, goal: "地図の流路" }]);
+	state.next = "knowledge";
+	state.taskId = "r";
+	state.initiative = "self";
+	let n = 0;
+	state.tools = async () =>
+		n++ === 0 ? tool("web_search", { query: "旧河川図" }) : done();
+	state.stage = () => ({
+		...edit,
+		decision: "skip",
+		advanced: true,
+		progress: {
+			status: "continue",
+			summary: "川を確認",
+			remaining: "橋の位置を確認",
+			waitMinutes: 2,
+		},
+	});
+	await runtime.drive.step(controller().signal);
+	expect(store.research()[0]?.waitUntil).toBe(state.time + 120000);
+	expect(store.experience.context("地図")?.experiences[0]).toMatchObject({
+		initiative: "request",
+		outcome: "continue",
+		result: "川を確認",
+		remaining: "橋の位置を確認",
+		delivery: "unconfirmed",
+	});
+	await runtime.stop();
+});
+
+test("a suggestion cannot be stored directly as a personal preference", async () => {
+	const { state, runtime, store } = fixture();
+	let round = 0;
+	state.tools = async () =>
+		round++ === 0
+			? tool("memory_add", {
+					subject: "self",
+					origin: "self_thought",
+					kind: "preference",
+					text: "陶芸が好き",
+				})
+			: done("提案を覚えました");
+	await runtime.submitUserMessage("陶芸を勧めたい。");
+	await runtime.stop();
+	expect(store.selfMemories()).toHaveLength(0);
+});
+
+test("a selected, due report is not redirected by the autonomous research balance", async () => {
+	const { runtime, store, state, calls } = fixture();
+	const u = store.appendChat({
+		role: "user",
+		text: "川を確認",
+		refs: [],
+		at: state.time,
+	});
+	store.saveResearch([
+		{
+			id: "river",
+			userTurnId: u.id,
+			goal: "川の再確認",
+			evidence: [
+				{
+					tool: "web_search",
+					snippet: "川の記録",
+					summary: "記録",
+					sources: ["https://example.com/river"],
+				},
+			],
+		},
+	]);
+	state.next = "knowledge";
+	state.taskId = "river";
+	let n = 0;
+	state.stage = (name) => {
+		if (name === "ask_draft_output")
+			return { reason: "別の行動", devProposal: null, drafts: [] };
+		return {
+			...edit,
+			decision: "skip",
+			progress: {
+				status: ++n < 3 ? "continue" : "complete",
+				remaining: "照合",
+				summary: "確認済み",
+				waitMinutes: 2,
+			},
+		};
+	};
+	try {
+		for (let i = 0; i < 3; i++) {
+			await runtime.drive.step(controller().signal);
+			state.time += 120000;
+		}
+		expect(calls.filter((s) => s === "knowledge_editorial")).toHaveLength(3);
+		expect(calls).not.toContain("ask_draft_output");
+		expect(store.research()).toHaveLength(0);
+		expect(store.draftAsks()[0]?.report?.requestId).toBe("river");
+	} finally {
+		await runtime.stop();
+	}
+});
+test("a revised investigation without a new wiki tracks the new report, not the discarded draft", async () => {
+	const { runtime, store, state, dir } = fixture();
+	const { settle } = await import("../research.ts");
+	const u = store.appendChat({
+		role: "user",
+		text: "調査を続けて",
+		refs: [],
+		at: state.time,
+	});
+	const task = { id: "repeat", goal: "旧河道の再確認", userTurnId: u.id };
+	store.saveResearch([task]);
+	const saved = store.writeWiki({ id: "river", title: "川", body: "初版" });
+	const previous = settle(
+		store,
+		task,
+		[],
+		state.time,
+		{
+			id: "river",
+			revision: saved.revision!,
+			title: "川",
+			summary: "初版",
+			change: "記録",
+			refs: [],
+		},
+		{ status: "complete", summary: "初版", remaining: "", waitMinutes: 0 },
+	)!;
+	store.writeWiki({ id: "river", title: "川", body: "訂正" });
+	expect(store.listAsks().find((a) => a.id === previous.id)?.status).toBe(
+		"dropped",
+	);
+	state.next = "knowledge";
+	state.taskId = task.id;
+	await runtime.drive.step(controller().signal);
+	const ask = store.draftAsks()[0]!;
+	expect(ask.report?.requestId).toBe(task.id);
+	expect(ask.finding).toBeUndefined();
+	deliver(
+		store,
+		ask,
+		{
+			at: state.time,
+			role: "proactive",
+			purpose: "report",
+			refs: [],
+			text: ask.text,
+		},
+		() => {},
+	);
+	expect(
+		createPersonStore(dir).experience.context(task.goal)?.experiences[0]
+			?.delivery,
+	).toBe("spoken");
+	await runtime.stop();
+});
+
+for (const source of ["memory_search", "wiki_read"] as const) {
+	test(`a skipped note still tracks ${source} and ignores unrelated chat when tracing a self-directed result`, async () => {
+		const { runtime, store, state, dir } = fixture();
+		const u = store.appendChat({
+			role: "user",
+			text: "花を買った",
+			refs: [],
+			at: state.time,
+		});
+		const unrelated = store.addMemory({
+			origin: "user",
+			text: u.text,
+			refs: [u.id],
+		});
+		const memory =
+			source === "memory_search"
+				? store.addMemory({
+						origin: "self_thought",
+						text: "古地図で水門を発見",
+						refs: [],
+					})
+				: null;
+		if (!memory)
+			store.writeWiki({ id: "river", title: "古地図", body: "水門を発見" });
+		state.next = "knowledge";
+		state.initiative = "self";
+		let n = 0;
+		state.tools = async () =>
+			n++ === 0
+				? tool(source, memory ? { query: "古地図" } : { id: "river" })
+				: done();
+		state.stage = () => ({
+			...edit,
+			decision: "skip",
+			advanced: true,
+			reflection: "水門の位置を特定",
+		});
+		try {
+			await runtime.drive.step(controller().signal);
+		} finally {
+			await runtime.stop();
+		}
+		const view = () =>
+			createPersonStore(dir).experience.context("地図")?.experiences[0];
+		expect(view()?.result).toBe("水門の位置を特定");
+		store.forgetMemories(unrelated.id);
+		expect(view()?.result).toBe("水門の位置を特定");
+		if (memory) store.forgetMemories(memory.id);
+		else store.writeWiki({ id: "river", title: "訂正", body: "別の位置" });
+		expect(store.experience.context("地図")).toBeUndefined();
+		expect(view()).toBeUndefined();
+	});
+}
+
+test("a continuation loses withdrawn evidence and the plan derived from it before the next Think", async () => {
+	const { runtime, store, state, dir } = fixture();
+	const memory = store.addMemory({
+		origin: "self_thought",
+		text: "古地図で水門を発見",
+		refs: [],
+	});
+	store.saveResearch([{ id: "gates", userTurnId: "u", goal: "地図" }]);
+	state.next = "knowledge";
+	state.taskId = "gates";
+	let n = 0;
+	state.tools = async () =>
+		n++ === 0 ? tool("memory_search", { query: "古地図" }) : done();
+	state.stage = () => ({
+		...edit,
+		decision: "skip",
+		progress: {
+			status: "continue",
+			remaining: "水門の現地を確認",
+			summary: "水門を発見",
+			waitMinutes: 0,
+		},
+	});
+	try {
+		await runtime.drive.step(controller().signal);
+		const pending = store.research()[0]!;
+		expect(pending.evidence?.[0]?.localRefs).toEqual([memory.id]);
+		expect(pending.waitUntil).toBe(0);
+		expect(pending.next).toContain("水門");
+		store.forgetMemories(memory.id);
+		const restored = createPersonStore(dir);
+		expect(restored.researchForPrompt()[0]?.next).toBeUndefined();
+		expect(restored.research()[0]?.evidence).toEqual([]);
+		let gather = "";
+		state.tools = async (r) => {
+			gather = JSON.stringify(r.input);
+			return done();
+		};
+		await runtime.drive.step(controller().signal);
+		expect(state.thinkPrompt).not.toContain("水門");
+		expect(gather).toContain("地図");
+		expect(gather).not.toContain("水門");
+		expect(gather).not.toContain("previousEvidence");
+		expect(store.research()).toHaveLength(0);
+		expect(store.draftAsks()[0]?.report?.requestId).toBe("gates");
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("forgetting evidence withdraws a pending report and preserves just the original assignment", async () => {
+	const { store, dir, state } = fixture();
+	const { settle } = await import("../research.ts");
+	const source = store.addMemory({
+		origin: "self_thought",
+		text: "水門の調査記録",
+		refs: [],
+	});
+	const task = { id: "river", userTurnId: "msg-user", goal: "古地図を調べる" };
+	store.saveResearch([task]);
+	const item = {
+		tool: "memory_search",
+		summary: "検索",
+		snippet: "水門",
+		localRefs: [source.id],
+	};
+	const report = settle(store, task, [item], state.time, undefined, {
+		status: "complete",
+		summary: "水門の位置を特定",
+		remaining: "",
+		waitMinutes: 0,
+	})!;
+	expect(store.draftAsks()[0]?.id).toBe(report.id);
+	store.forgetMemories(source.id);
+	const next = createPersonStore(dir);
+	expect(next.draftAsks()).toHaveLength(0);
+	expect(next.listAsks().find((a) => a.id === report.id)?.decisionReason).toBe(
+		"source_withdrawn",
+	);
+	expect(next.researchForPrompt()).toEqual([task]);
+});
+
+test("the remaining plan keeps its dependencies even when older snippets roll off", async () => {
+	const { store, state } = fixture();
+	const { settle } = await import("../research.ts");
+	const source = store.addMemory({
+		origin: "self_thought",
+		text: "橋",
+		refs: [],
+	});
+	const task = { id: "bridges", userTurnId: "msg-user", goal: "記録の比較" };
+	store.saveResearch([task]);
+	const recent = Array.from({ length: 4 }, (_, i) => ({
+		tool: "web_search",
+		summary: "資料" + i,
+		snippet: "一覧",
+	}));
+	settle(
+		store,
+		task,
+		[
+			{
+				tool: "memory_search",
+				summary: "検索",
+				snippet: "橋",
+				localRefs: [source.id],
+			},
+			...recent,
+		],
+		state.time,
+		undefined,
+		{
+			status: "continue",
+			summary: "川",
+			remaining: "橋の長さ",
+			waitMinutes: 5,
+		},
+	);
+	expect(store.research()[0]?.evidence).toEqual(recent);
+	expect(store.researchForPrompt()[0]?.next).toBe("橋の長さ");
+	store.forgetMemories(source.id);
+	const current = store.researchForPrompt()[0]!;
+	expect(current.next).toBeUndefined();
+	expect(current.evidence).toEqual(recent);
+});
+
+test("forgetting the memory used for a new note also withdraws its pending share", async () => {
+	const { runtime, store, state, dir } = fixture();
+	const source = store.addMemory({
+		origin: "self_thought",
+		text: "旧地図には橋があった",
+		refs: [],
+	});
+	state.next = "knowledge";
+	state.initiative = "self";
+	let n = 0;
+	state.tools = async () =>
+		n++ === 0 ? tool("memory_search", { query: "旧地図" }) : done();
+	state.stage = (name) =>
+		name === "knowledge_editorial"
+			? { ...edit, advanced: true }
+			: { ...note, share: "橋の位置がわかったよ" };
+	try {
+		await runtime.drive.step(controller().signal);
+	} finally {
+		await runtime.stop();
+	}
+	expect(store.readWiki("river")?.refs).toContain(source.id);
+	expect(store.draftAsks()).toHaveLength(1);
+	store.forgetMemories(source.id);
+	const next = createPersonStore(dir);
+	expect(next.draftAsks()).toHaveLength(0);
+	expect(next.readWiki("river")).toBeNull();
+	expect(next.experience.context("地図")).toBeUndefined();
 });

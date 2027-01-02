@@ -59,7 +59,7 @@ Options:
   --fresh                   起動前に保存データを初期化する
   --max-usd <num>           安全装置の上限USD（既定: 100, 0で無制限）
   --speak-interval <sec>    自発発話の最短間隔秒（既定: 25）
-  --step-delay <ms>         Driveステップ間の待ちms（既定: 8000）
+  --step-delay <ms>         指定時だけ Think の待ち時間を固定（ms）
   --model <name>            使用モデル（既定: gpt-6-luna）
   --no-summary              進捗と回答を逐次表示し、思考要約を省く
   --no-stream               進捗と逐次表示を省き、回答をまとめて表示
@@ -201,6 +201,12 @@ function formatEvent(ev: DriveEvent, quietDrive: boolean): string | null {
 				? null
 				: dim(
 						`[${ev.stage}] 💭 ${clean(ev.text)}${ev.userFocus ? ` (user: ${clean(ev.userFocus)})` : ""}`,
+					);
+		case "drive_scheduled":
+			return quietDrive
+				? null
+				: dim(
+						`[think] 次回 ${localTime(ev.nextThinkAt)}（${Math.ceil((ev.nextThinkAt - ev.at) / 1000)}秒後・${ev.source}）`,
 					);
 		case "drive_error":
 			return yellow(
@@ -434,7 +440,7 @@ async function main() {
 				writeLine(
 					[
 						`running=${st.running} paused=${st.paused} busy=${st.foregroundBusy} unanswered=${st.unansweredProactive} knowledgeUnknowns=${activeKnowledgeUnknowns}`,
-						`quietUntil=${st.quietUntil ? localTime(st.quietUntil) : "none"}`,
+						`quietUntil=${st.quietUntil ? localTime(st.quietUntil) : "none"} nextThink=${st.drive.nextThinkAt ? localTime(st.drive.nextThinkAt) : "-"}`,
 						`usage: calls=${st.usage.calls} spent=$${st.usage.usd.toFixed(4)}`,
 						`drive: running=${st.drive.running} stage=${st.drive.lastStage ?? "-"} userFocus=${clean(st.drive.lastUserFocus ?? "-")} lastError=${st.drive.lastError ?? "-"}`,
 					].join("\n"),

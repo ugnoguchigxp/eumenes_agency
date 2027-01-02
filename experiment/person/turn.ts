@@ -1,5 +1,5 @@
 import type { PersonStore } from "./store.ts";
-import type { AskDraft, ToolCallRequest } from "./types.ts";
+import type { AskDraft, GatheredEvidence, ToolCallRequest } from "./types.ts";
 import { textSimilarity } from "./search.ts";
 
 // Think can finish a single conversational sentence. Its delivery permission
@@ -51,6 +51,18 @@ export function isFindingShare(draft: AskDraft) {
 		!!draft.finding &&
 		!draft.proposalId &&
 		!draft.report
+	);
+}
+
+export function localEvidenceRefs(
+	items: readonly GatheredEvidence[],
+	updatedWikiId?: string,
+	previous: readonly string[] = [],
+) {
+	return [
+		...new Set([...previous, ...items.flatMap((item) => item.localRefs ?? [])]),
+	].filter(
+		(ref) => !updatedWikiId || !ref.startsWith(`wiki:${updatedWikiId}@`),
 	);
 }
 

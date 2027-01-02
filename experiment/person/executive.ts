@@ -103,7 +103,8 @@ const executiveTools: readonly ToolSpec[] = [
 	},
 	{
 		name: "memory_search",
-		description: "ユーザーまたは自分の記憶を検索する。",
+		description:
+			"ユーザーまたは自分の記憶を検索する。関連する調査・開発の経験や自分の関心についての仮説も取得できる。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -124,6 +125,12 @@ const executiveTools: readonly ToolSpec[] = [
 			required: ["subject", "origin", "text"],
 			properties: {
 				subject: { type: "string", enum: [...memorySubjects] },
+				kind: {
+					type: "string",
+					enum: ["preference", "suggestion"],
+					description:
+						"本人の好みはpreference、相手からの勧めはsuggestion。勧めだけで自分の好みとみなさない。",
+				},
 				origin: { type: "string", enum: [...origins] },
 				text: { type: "string" },
 				replaceId: {
@@ -476,7 +483,7 @@ export function createExecutiveEngine(input: {
 					: {}),
 			}));
 			const drive = input.getDriveStatus();
-			const research = input.store.research();
+			const research = input.store.researchForPrompt();
 			const tools = executiveTools.filter((t) => {
 				if (t.name === "approve_development") return !!question?.proposalId;
 				if (t.name === "reject_development")
@@ -504,6 +511,7 @@ export function createExecutiveEngine(input: {
 						: {}),
 					userMemories: userMems.map((m) => ({
 						id: m.id,
+						kind: m.kind,
 						origin: m.origin,
 						text: m.text,
 					})),
@@ -513,11 +521,15 @@ export function createExecutiveEngine(input: {
 						text: m.text,
 					})),
 					...(priorResearch.length ? { priorResearch } : {}),
+					...(matchedIds.size
+						? input.store.experience.context(userText)
+						: undefined),
 					matchedMemories: relevantMemories
 						.filter((m) => !m.wiki)
 						.map((m) => ({
 							id: m.id,
 							subject: m.subject,
+							kind: m.kind,
 							origin: m.origin,
 							text: m.text,
 						})),
@@ -712,7 +724,11 @@ export function createExecutiveEngine(input: {
 										: undefined;
 								const hits = input.store.searchMemories(query, 8, subject);
 								summary = `memory_search: ${query.slice(0, 40)} (${hits.length})`;
-								output = JSON.stringify(hits);
+								const past =
+									subject === "user"
+										? undefined
+										: input.store.experience.context(query);
+								output = JSON.stringify(past ? { hits, ...past } : hits);
 								break;
 							}
 							case "memory_add": {
@@ -723,8 +739,13 @@ export function createExecutiveEngine(input: {
 								);
 								if (subject === "user" && (origin !== "user" || forgot))
 									throw new Error("user_evidence_required");
+								if (subject === "self" && args.kind)
+									throw new Error("personal_preference_requires_reflection");
 								const res = input.store.upsertMemory({
 									subject,
+									...(args.kind === "preference" || args.kind === "suggestion"
+										? { kind: args.kind }
+										: {}),
 									origin,
 									text: String(args["text"] ?? ""),
 									replaceId:
@@ -1128,6 +1149,7 @@ export function createExecutiveEngine(input: {
 							secSinceLastChat,
 							secSinceLastUser,
 							userMemories: userMems.map((m) => ({
+								kind: m.kind,
 								origin: m.origin,
 								text: m.text,
 							})),

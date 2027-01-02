@@ -76,7 +76,7 @@ export async function runThinkPhase(input: {
 	};
 
 	const runnable = input.store
-		.research()
+		.researchForPrompt()
 		.filter((r) => r.userTurnId && (r.waitUntil ?? 0) <= t);
 	const query =
 		runnable[0]?.goal ??
@@ -88,6 +88,17 @@ export async function runThinkPhase(input: {
 				.filter((m) => m.wiki)
 				.slice(0, 3)
 		: [];
+	let experience = input.store.experience.context(query);
+	// A short unrelated chat should not mask a current self-directed project.
+	if (!experience && !runnable.length && axisCounts.self) {
+		const active = interests
+			.filter((i) => i.axis === "self" && i.status === "active")
+			.sort((a, b) => b.updatedAt - a.updatedAt);
+		for (const interest of active.slice(0, 3)) {
+			experience = input.store.experience.context(interest.topic);
+			if (experience) break;
+		}
+	}
 	const taskSchema = runnable.length
 		? (await import("../research.ts")).think
 		: null;
@@ -99,6 +110,13 @@ export async function runThinkPhase(input: {
 				"あなたは自律エージェントの [think]（思考ラウンド）フェーズです。",
 				"自分自身のこと（selfMemories）と、ユーザーのこと（userMemories・最近の会話）の両方を軸に、今いちばん意味のある次の一手を1つだけ選びます。",
 				"",
+				"nextThinkInSec は行動完了から次の自発行動までの秒数。発話間隔とは別。返事待ちでも自分の興味を追える。続きがあれば数秒〜数十秒、材料が尽きたら長めに自分で決める。入力や調査期限で早く再開できる。",
+				"knowledge の initiative は自分で選んだ問いなら self、相手の勧めなら suggestion、依頼なら request。他は null。",
+				...(experience
+					? [
+							"experiences は過去の実行結果。既に試したことや報告済みの内容を繰り返さない。同じ問いへ戻るなら新しい根拠か別の手段を選ぶ。新たに確かめられることと自分が面白いと思う理由を考慮し、進展が薄ければ他の関心にも目を向ける。自己認識は反証もあり得る仮説。",
+						]
+					: []),
 				"【重要な判断基準】",
 				...(taskSchema
 					? [
@@ -120,17 +138,33 @@ export async function runThinkPhase(input: {
 						: []),
 				"- curiosity / knowledge / ask / dev / rest のバランスを保ちます。knowledge が全体の4〜5割を超えないよう、調べっぱなしにせず評価・問い立て・共有・休憩を混ぜます。",
 				"- 新しい調査や会話がないまま curiosity を連続で回しません。ユーザーが新しく挙げたプロジェクトや話題にまだ専用 Wiki ノートがない場合は、knowledge で簡潔な独立ノートを残すのを優先します。",
-				"- knowledgeUnknowns.untriaged（読んで新しく登録された未知）があるときは、まず curiosity を選んで pursue（深掘り）か dismiss（取るに足りないので閉じて別の話題へ移る）かを評価します。",
-				"- knowledge を選ぶときは、すでに肥大化した Wiki ノート（bodyChars > 5000）を延々掘り続けず、knowledgeUnknowns.pursue（targetKnowledgeUnknownId を指定）や新しい論点を狙います。",
-				"- sandboxFiles に既存プロトタイプがあり、次の小さな検証・パラメータ比較が自然に見えるときは、ask で devProposal を出してユーザー許可を求めて構いません。",
+				...(untriagedKnowledgeUnknowns.length
+					? [
+							"- knowledgeUnknowns.untriaged（読んで新しく登録された未知）があるときは、まず curiosity を選んで pursue（深掘り）か dismiss（取るに足りないので閉じて別の話題へ移る）かを評価します。",
+						]
+					: []),
+				...(wiki.length || pursueKnowledgeUnknowns.length
+					? [
+							"- knowledge を選ぶときは、すでに肥大化した Wiki ノート（bodyChars > 5000）を延々掘り続けず、knowledgeUnknowns.pursue（targetKnowledgeUnknownId を指定）や新しい論点を狙います。",
+						]
+					: []),
+				...(input.sandboxFiles?.length
+					? [
+							"- sandboxFiles に既存プロトタイプがあり、次の小さな検証・パラメータ比較が自然に見えるときは、ask で devProposal を出してユーザー許可を求めて構いません。",
+						]
+					: []),
 				...(waiting
 					? [
 							"返事待ちの質問があります。別の問いの探索や発見の共有は続けられます。質問は重ねません。",
 						]
-					: [
-							"- unansweredProactive >= 1 で openAsks も残っているときは、ユーザーの思考を追い越さないよう curiosity か rest を優先します。",
-						]),
-				"- openKnowledgeQuestions（Wiki に残っている未解決の疑問）があれば、knowledge の具体的な宿題として扱います。",
+					: input.unansweredProactive && openAsks.length
+						? ["返事待ちと下書きがあるため、curiosity か rest を優先します。"]
+						: []),
+				...(openKnowledge.length
+					? [
+							"- openKnowledgeQuestions（Wiki に残っている未解決の疑問）があれば、knowledge の具体的な宿題として扱います。",
+						]
+					: []),
 				"- nextAction の選択肢:",
 				"  - curiosity: user / self / bridge（両方の交差点）の記憶やニュースから新しい興味を見つけ・解釈し、興味ツリーを更新する",
 				"  - knowledge: 関連する資料や既存の調査記録を読み、外部情報が役立つ問いは Web検索や公開資料の確認で掘り下げ、発見を記録する（コード実行は不可）",
@@ -142,6 +176,7 @@ export async function runThinkPhase(input: {
 			prompt: JSON.stringify(
 				{
 					now: new Date(t).toISOString(),
+					...experience,
 					...(priorResearch.length ? { priorResearch } : {}),
 					...(taskSchema
 						? {
@@ -154,6 +189,7 @@ export async function runThinkPhase(input: {
 						: {}),
 					userMemories: userMems.map((m) => ({
 						id: m.id,
+						kind: m.kind,
 						origin: m.origin,
 						text: m.text,
 					})),

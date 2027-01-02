@@ -50,6 +50,9 @@ export async function runCuriosityPhase(input: {
 	const recentlyDismissedKnowledgeUnknowns = input.store
 		.listKnowledgeUnknowns(["dismissed"])
 		.slice(-6);
+	const experience = input.store.experience.context(
+		input.goal || input.userFocus,
+	);
 	const activeInterestCount = interests.filter(
 		(i) => i.status === "seed" || i.status === "active",
 	).length;
@@ -64,7 +67,12 @@ export async function runCuriosityPhase(input: {
 				"- axis の使い分け:",
 				"  - user: ユーザーの関心・生活・困りごと・価値観に直結する興味",
 				"  - bridge: ユーザーの関心と自分の探究テーマが交差する興味",
-				"  - self: 自分自身の知的好奇心から広がる興味",
+				"  - self: 自分自身の知的好奇心から広がる興味。提案だけで自分の好みとみなさず、自分で追いたい理由を持つ。",
+				...(experience
+					? [
+							"experiences と照合し、自分にとって何が面白く何を新たに試せるかを考える。同じことを繰り返すだけの問いは休ませる。selfHypothesis は経験からの仮説であり、別の可能性や反例も考慮する。",
+						]
+					: []),
 				"- 自分の技術テーマだけに偏らず、openUserUnknowns（ユーザーについてまだ知らない空白）や openKnowledgeQuestions（Wiki の未解決の疑問）と直接つながる枝（user / bridge / self）を育てます。",
 				"- knowledgeUnknownTriages で untriagedKnowledgeUnknowns（記事や調査を読んで新しく見つかった未知）を必ず評価してください（古くなった pursueKnowledgeUnknowns の見直しも可）:",
 				"  - pursue: 本当に面白そう・ユーザーの研究や自分の探究に効く問い → 深掘り候補にする（必要なら対応する興味ノードを spawns / updates で作る）。",
@@ -75,9 +83,11 @@ export async function runCuriosityPhase(input: {
 			].join("\n"),
 			prompt: JSON.stringify(
 				{
+					...experience,
 					goal: input.goal,
 					userFocus: input.userFocus,
 					userMemories: userMems.map((m) => ({
+						kind: m.kind,
 						origin: m.origin,
 						text: m.text,
 					})),

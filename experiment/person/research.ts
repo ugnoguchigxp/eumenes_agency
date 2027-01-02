@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { localEvidenceRefs } from "./turn.ts";
 import { evidenceRefs } from "./evidence.ts";
 import {
 	knowledgeEditorialSchema,
@@ -73,13 +74,20 @@ export function settle(
 	const items = store.research();
 	if (!items.includes(task)) return;
 	const others = items.filter((r) => r !== task);
+	const localRefs = localEvidenceRefs(evidence, finding?.id, task.localRefs);
+	if (localRefs.some((ref) => store.isSuppressed(ref))) return;
 	if (decision?.status === "continue") {
 		store.saveResearch([
 			...others,
 			{
 				...task,
 				next: decision.remaining,
-				waitUntil: at + decision.waitMinutes * 60_000,
+				...(localRefs.length ? { localRefs } : {}),
+				// Zero means immediately eligible. Let the normal Think schedule
+				// apply instead of creating an overdue deadline every step.
+				waitUntil: decision.waitMinutes
+					? at + decision.waitMinutes * 60_000
+					: 0,
 				evidence: evidence.slice(-4),
 			},
 		]);
@@ -99,16 +107,13 @@ export function settle(
 	};
 	const { ask } = store.enqueueAsk({
 		report,
-		...(finding
-			? {
-					finding,
-					request: {
-						id: task.id,
-						goal: task.goal,
-						userTurnId: task.userTurnId!,
-					},
-				}
-			: {}),
+		...(finding ? { finding } : {}),
+		request: {
+			id: task.id,
+			goal: task.goal,
+			userTurnId: task.userTurnId!,
+			...(localRefs.length ? { localRefs } : {}),
+		},
 		kind: "share",
 		topic: task.goal,
 		text: [
@@ -121,7 +126,7 @@ export function settle(
 			.join("\n"),
 		whyForUser: "引き受けた調査の報告",
 		origin: refs.length ? "web" : "self_thought",
-		refs: [task.userTurnId!, ...refs],
+		refs: [task.userTurnId!, ...localRefs, ...refs],
 		at,
 	});
 	if (ask) store.saveResearch(others);

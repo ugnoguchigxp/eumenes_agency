@@ -1,3 +1,4 @@
+import { reflectionSchema } from "../experience.ts";
 import type { LunaClient } from "../luna.ts";
 import type { PersonStore } from "../store.ts";
 import {
@@ -8,6 +9,9 @@ import {
 	type PersonConfig,
 } from "../types.ts";
 
+const withReflection = memoryConsolidationSchema.extend({
+	reflection: reflectionSchema.nullable(),
+});
 interface MemoryContext {
 	readonly store: PersonStore;
 	readonly luna: LunaClient;
@@ -36,8 +40,16 @@ export function createMemoryAgent(
 	let active: AbortController | undefined;
 	let pending = false;
 	let deferred: ReturnType<typeof setImmediate> | undefined;
+	// Only a partial batch needs a timer. A long Think sleep must not
+	// postpone consolidation or require polling the model.
+	let flush: ReturnType<typeof setTimeout> | undefined;
+	function clearFlush() {
+		if (flush) clearTimeout(flush);
+		flush = undefined;
+	}
 
 	async function run(signal: AbortSignal) {
+		clearFlush();
 		const chat = input.store.recentChat(12);
 		const activity = input.activity();
 		const notes = input.store.wikiRevision;
@@ -50,7 +62,8 @@ export function createMemoryAgent(
 		const turns = users.slice(prior + 1);
 		const changes = turns.length + notes - cursor.notes;
 		const completed = activity > cursor.activity;
-		if (!changes && !completed) {
+		const batch = input.store.experience.reviewBatch();
+		if (!changes && !completed && !batch) {
 			since = undefined;
 			return;
 		}
@@ -62,15 +75,19 @@ export function createMemoryAgent(
 		);
 		const firstUser = !cursor.user && !!user;
 		if (
+			!batch &&
 			!firstUser &&
 			!completed &&
 			!answered &&
 			changes < 2 &&
 			input.now() - since < 30_000
-		)
+		) {
+			flush = setTimeout(request, 30_000 - (input.now() - since));
+			flush.unref();
 			return;
+		}
 		const wiki = input.store.listWiki().slice(0, 6);
-		const summary = await consolidate({ ...input, chat, wiki, signal });
+		const summary = await consolidate({ ...input, chat, wiki, signal, batch });
 		if (summary === undefined || signal.aborted) return;
 		if (user && user !== cursor.user) input.store.markConsolidated(user);
 		lastSource = { user: user ?? cursor.user, notes, activity };
@@ -112,11 +129,12 @@ export function createMemoryAgent(
 
 	return {
 		request,
-		afterReply() {
+		afterCommit() {
 			deferred ??= setImmediate(request);
 		},
 		cancel() {
-			const interrupted = Boolean(deferred || active);
+			const interrupted = Boolean(deferred || active || flush);
+			clearFlush();
 			if (deferred) clearImmediate(deferred);
 			deferred = undefined;
 			pending = false;
@@ -133,12 +151,13 @@ export function createMemoryAgent(
  */
 async function consolidate(
 	input: MemoryContext & {
+		readonly batch: ReturnType<PersonStore["experience"]["reviewBatch"]>;
 		readonly chat: readonly ChatTurn[];
 		readonly wiki: readonly WikiMeta[];
 		readonly signal: AbortSignal;
 	},
 ): Promise<string | undefined> {
-	const { chat, wiki } = input;
+	const { chat, wiki, batch } = input;
 	const revision = input.store.memoryRevision;
 	const userId = input.store.latestUserId();
 	input.signal.throwIfAborted();
@@ -168,13 +187,19 @@ async function consolidate(
 			effort: input.config.driveEffort,
 			instructions: [
 				"あなたは自律エージェントの [memory]（記憶と空白の更新）フェーズです。",
+				...(batch
+					? [
+							"reflection は自分で選んだ複数の行動の振り返り。observations の異なる経験IDを2件以上 experienceIds に挙げ、何に惹かれたか、見方がどう変わったかを控えめな仮説にする。共通性が弱い、同じ調査の繰り返し、相手に合わせただけなら reflection=null。以前の仮説の修正・撤回は replaceId に previous のIDを入れ、撤回時だけ hypothesis=null。upserts には転記しない。",
+						]
+					: []),
 				"会話・Wiki・直近の活動から、「ユーザーに関する生きた認識 (subject: user)」「自分自身の認識 (subject: self)」「まだ知らないユーザーについての空白 (newUnknowns)」を更新します。",
 				"- 本人の直近の発言から、今後にも関わる事実・好み・希望・話し方を拾い、既存の同じ事実は再登録しません。訂正は新しい本人発言を優先し、忘却された情報を復元しません。",
 				"- Wiki はすでに検索索引に入っている。同じ調査の要約をもう一度記憶に写さず、今後の行動を変える発見や本人の新しい希望だけを残す。材料がなければ空配列。",
 				"- upserts:",
 				"  - user: refs に根拠となる recentChat の本人の発話 id を入れる。ユーザーが明言した好み・関心・状況・要望（推測で断定せず、origin は原則 user）。",
 				"  - unansweredAgentMessagesAfterLastUser には、ユーザーがまだ返答していないエージェント側の発話・提案だけが入っています。それより前のユーザー発言（例：「いいですよ」）を後の提案への承諾として結びつけてはいけません。subject: user の記憶は role: user の発言で明示された内容だけを根拠にします。",
-				"  - self: 自分の体験・見立て・接し方の学び・次に検証したい仮説（origin を誠実に区別）。",
+				"  - 本人の好みも、こちらへの勧めも subject=user、origin=user。好みは kind=preference、勧めは kind=suggestion として別々に残す。勧めから好みを推測しない。それ以外の kind は null。",
+				"  - self は接し方や作業上の学びと仮説。自己の嗜好は upserts に書かない。相手の提案や自分の発話は自分の嗜好の裏付けにはならない。",
 				"  - 既存記憶の内容が変わった・訂正されたときは、新しい行を増やさず replaceId に古い記憶の id を指定して上書きします。",
 				"- newUnknowns: ユーザーを理解するうえでまだ分かっていない具体的な空白（会話や記憶の薄い部分から最大3件）。",
 				"- resolvedUnknownIds: 会話で既に答えが分かった openUserUnknowns の id（明示的な回答だけでなく、実際のリクエストや行動パターンから実質的に答えが見えているものも含む）。",
@@ -182,8 +207,12 @@ async function consolidate(
 			].join("\n"),
 			prompt: JSON.stringify(
 				{
+					...(batch
+						? { observations: batch.observations, previous: batch.previous }
+						: {}),
 					existingUserMemories: userMems.map((m) => ({
 						id: m.id,
+						kind: m.kind,
 						origin: m.origin,
 						text: m.text,
 					})),
@@ -218,9 +247,9 @@ async function consolidate(
 				null,
 				2,
 			),
-			schema: memoryConsolidationSchema,
+			schema: batch ? withReflection : memoryConsolidationSchema,
 			schemaName: "memory_consolidation",
-			maxOutputTokens: 700,
+			maxOutputTokens: batch ? 950 : 700,
 		},
 		input.signal,
 	);
@@ -242,6 +271,7 @@ async function consolidate(
 		return;
 	const userIds = chat.filter((c) => c.role === "user").map((c) => c.id);
 	for (const item of res.value.upserts) {
+		if (item.subject === "self" && item.kind) continue;
 		const refs =
 			item.subject === "user"
 				? item.refs.length === 0 && userIds.length === 1
@@ -256,6 +286,7 @@ async function consolidate(
 		if (refs.some((r) => input.store.isSuppressed(r))) continue;
 		const saved = input.store.upsertMemory({
 			subject: item.subject,
+			kind: item.kind ?? undefined,
 			origin: item.origin,
 			text: item.text,
 			replaceId: item.replaceId,
@@ -284,7 +315,18 @@ async function consolidate(
 		if (input.store.resolveUnknown(id, "answered", t)) unknownsResolved++;
 	}
 
-	const summary = `user +${userAdded} / self +${selfAdded} / replaced ${replaced} / unknowns +${unknownsAdded} -${unknownsResolved}${res.value.summary ? ` — ${res.value.summary.slice(0, 70)}` : ""}`;
+	if (batch) {
+		const output = reflectionSchema
+			.nullable()
+			.safeParse("reflection" in res.value ? res.value.reflection : undefined);
+		// An invalid citation is a skipped reflection, not a reason to issue
+		// another model call on every idle turn.
+		input.store.experience.finishReview(
+			batch,
+			output.success ? output.data : null,
+		);
+	}
+	const summary = `user +${userAdded} / self +${selfAdded} / replaced ${replaced} / unknowns +${unknownsAdded} -${unknownsResolved}${batch ? " — 経験を振り返りました" : res.value.summary ? ` — ${res.value.summary.slice(0, 70)}` : ""}`;
 	input.emit({
 		type: "drive_stage",
 		at: t,

@@ -1,5 +1,5 @@
 import type { LunaClient } from "./luna.ts";
-import { isFindingShare, markReady } from "./turn.ts";
+import { isFindingShare, localEvidenceRefs, markReady } from "./turn.ts";
 import { runAskPhase } from "./phases/ask.ts";
 import { runCuriosityPhase } from "./phases/curiosity.ts";
 import { authorized } from "./approval.ts";
@@ -8,7 +8,12 @@ import { createMemoryAgent } from "./phases/memory.ts";
 import { runThinkPhase } from "./phases/think.ts";
 import type { Sandbox } from "./sandbox.ts";
 import type { PersonStore } from "./store.ts";
-import type { DriveEvent, GatheredEvidence, PersonConfig } from "./types.ts";
+import type {
+	AskDraft,
+	DriveEvent,
+	GatheredEvidence,
+	PersonConfig,
+} from "./types.ts";
 import type { FetchLike } from "./web.ts";
 
 const MAX_RECENT_QUERIES = 30;
@@ -17,6 +22,7 @@ export interface DriveEngine {
 	readonly memory: ReturnType<typeof createMemoryAgent>;
 	step(signal: AbortSignal): Promise<{
 		readonly rested: boolean;
+		readonly nextThinkInSec?: number;
 		readonly aborted: boolean;
 		readonly rounds: number;
 		readonly thought: string;
@@ -187,6 +193,9 @@ export function createDriveEngine(input: {
 					rememberAction("[think] dev -> ask (approval required)");
 				} else if (
 					chosen === "knowledge" &&
+					// A due user commitment has already been selected by Think.
+					// The mix limit only balances discretionary exploration.
+					!research &&
 					(consecutiveKnowledge >= 2 ||
 						knowledgeInLast5 >= 3 ||
 						(consecutiveKnowledge >= 1 && untriagedCount >= 2))
@@ -314,17 +323,71 @@ export function createDriveEngine(input: {
 						signal.throwIfAborted();
 						rounds += knowRes.rounds;
 						if (knowRes.madeNovelChange) askAttempts = 0;
+						const note = knowRes.finding;
+						const report = knowRes.progress;
+						const contextId =
+							research?.userTurnId ??
+							(decision.initiative === "self" ? null : user);
+						// Bind this outcome to the precise report returned by settlement.
+						let reportAsk: AskDraft | null | undefined;
 						if (research) {
 							const { settle } = await import("./research.ts");
 							signal.throwIfAborted();
-							const ask = settle(
+							reportAsk = settle(
 								input.store,
 								research,
 								evidence,
 								now(),
-								knowRes.finding,
-								knowRes.progress,
+								note,
+								report,
 							);
+						}
+						input.store.experience.record({
+							at: now(),
+							action: "knowledge",
+							initiative: research?.userTurnId
+								? "request"
+								: (decision.initiative ?? "unknown"),
+							goal: research?.goal ?? decision.goal,
+							outcome:
+								report?.status ??
+								(knowRes.madeNovelChange
+									? "advanced"
+									: evidence.length
+										? "unchanged"
+										: "failed"),
+							result:
+								report?.summary ??
+								note?.summary ??
+								knowRes.result ??
+								"根拠を確認できなかった",
+							remaining: report?.remaining ?? knowRes.remaining ?? "",
+							sources: evidence.flatMap(
+								(e) =>
+									e.sources ?? (e.tool === "sandbox_read" ? [e.summary] : []),
+							),
+							refs: [
+								...(contextId ? [contextId] : []),
+								...localEvidenceRefs(evidence, note?.id, research?.localRefs),
+								...(note ? note.refs : []),
+							],
+							...(note
+								? { wiki: { id: note.id, revision: note.revision } }
+								: {}),
+							...(reportAsk ? { reportAskId: reportAsk.id } : {}),
+							...(targetInterest && !research
+								? { interestId: targetInterest.id }
+								: {}),
+						});
+						if (
+							note ||
+							(!research &&
+								decision.initiative === "self" &&
+								knowRes.madeNovelChange)
+						)
+							memory.afterCommit();
+						if (research) {
+							const ask = reportAsk;
 							if (ask)
 								emitWithHook({
 									type: "ask_created",
@@ -464,6 +527,7 @@ export function createDriveEngine(input: {
 							now,
 						});
 						rounds += devRes.rounds;
+						if (devRes.completed) memory.afterCommit();
 						break;
 					}
 					case "rest": {
@@ -480,7 +544,13 @@ export function createDriveEngine(input: {
 					aborted: false,
 					rounds,
 				});
-				return { rested, aborted: false, rounds, thought: finalThought };
+				return {
+					rested,
+					aborted: false,
+					rounds,
+					thought: finalThought,
+					nextThinkInSec: decision.nextThinkInSec,
+				};
 			} catch (error) {
 				if (
 					signal.aborted ||

@@ -342,6 +342,21 @@ export async function runDevPhase(input: {
 							interestId: proposal.interestId,
 							at: input.now(),
 						});
+						input.store.experience.record({
+							at,
+							action: "dev",
+							initiative: "approved",
+							goal: proposal.goal,
+							result: resultSummary,
+							outcome: "complete",
+							remaining: development.remaining.join("、"),
+							sources: files,
+							refs: [`dev:${proposalId}`],
+							...(askRes.ask ? { reportAskId: askRes.ask.id } : {}),
+							...(proposal.interestId
+								? { interestId: proposal.interestId }
+								: {}),
+						});
 						input.emit({
 							type: "dev_completed",
 							at: input.now(),
