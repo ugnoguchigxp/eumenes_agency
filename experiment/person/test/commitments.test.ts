@@ -1323,6 +1323,7 @@ test("only the initial seed choice gets search guidance, and a grounded Ask surv
 	try {
 		await runtime.drive.step(signal);
 		expect(state.thinkInstructions).toContain("会話前の seed");
+		expect(state.thinkInstructions).not.toContain("同じ共感や要約");
 		await runtime.submitUserMessage("街のスケッチを始めたよ");
 		const id = store.latestUserId()!;
 		state.next = "ask";
@@ -1349,6 +1350,70 @@ test("only the initial seed choice gets search guidance, and a grounded Ask surv
 		await runtime.stop();
 	}
 });
+
+for (const share of [false, true]) {
+	test(`a conversational follow-up preserves autonomous exploration and timing with speech=${share}`, async () => {
+		const { runtime, store, state, calls } = fixture();
+		const signal = controller().signal;
+		const u = store.appendChat({
+			role: "user",
+			text: "橋を渡る時に音が変わるよ",
+			at: state.time,
+			refs: [],
+		});
+		const a = store.appendChat({
+			role: "assistant",
+			text: "音の変わり目って面白いね。",
+			at: state.time,
+			refs: [],
+			replyTo: u.id,
+		});
+		const text = "手前・橋の上・渡った先で音を比べてみたいな。";
+		state.next = "curiosity";
+		state.initiative = "self";
+		state.think = {
+			goal: "構造による響きの違い",
+			nextThinkInSec: 37,
+			waitForInput: false,
+		};
+		state.speech = share
+			? { kind: "share", topic: "橋の音", text, refs: [u.id, a.id] }
+			: null;
+		state.stage = () => ({
+			interpretation: "橋桁の構造が気になる",
+			spawns: [],
+			updates: [],
+			knowledgeUnknownTriages: [],
+		});
+		try {
+			// Complete the initial memory batch before counting speech and exploration.
+			runtime.drive.memory.request();
+			await waitFor(() => store.consolidatedUserId() === u.id);
+			expect(calls).toEqual(["memory_consolidation"]);
+			calls.length = 0;
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				independent: true,
+				rested: false,
+				nextThinkInSec: 37,
+				rounds: 2,
+			});
+			expect(state.thinkInstructions).toContain("同じ共感や要約");
+			const drafts = store.draftAsks();
+			expect(drafts).toHaveLength(share ? 1 : 0);
+			if (share)
+				expect(
+					await runtime.executive.evaluateAsks(drafts, speechGate, signal),
+				).toMatchObject({
+					status: "spoken",
+					reason: "ready_in_think",
+					utterance: text,
+				});
+			expect(calls).toEqual(["think_decision", "curiosity_output"]);
+		} finally {
+			await runtime.stop();
+		}
+	});
+}
 
 test("one Think finishes a simple question, still subject to timing and user activity", async () => {
 	const { state, store, runtime, calls } = fixture();
@@ -2630,4 +2695,797 @@ test("verification is scoped to one real answer and disabled after a tool call, 
 	await local.runtime.drive.step(controller().signal);
 	expect(local.state.verificationOffered).toEqual([false]);
 	await local.runtime.stop();
+});
+
+test("a new private question can grow from nothing, a seed or a dormant project while the partner holds the floor", async () => {
+	const { runtime, state, store, calls, events } = fixture();
+	const u = store.appendChat({
+		role: "user",
+		text: "私が続きを書くね",
+		at: state.time,
+		refs: [],
+	});
+	const dormant = store.spawnInterest({
+		topic: "風紋",
+		why: "砂丘の記録",
+		derivedFrom: null,
+		axis: "self",
+		at: 1,
+	}).node;
+	store.updateInterest(dormant.id, { status: "dormant", at: 2 });
+	for (let i = 0; i < 18; i++)
+		store.spawnInterest({
+			topic: "庭の草木" + i,
+			why: "会話",
+			axis: "user",
+			derivedFrom: null,
+			at: 3 + i,
+		});
+	const seed = store.seedInterest("星のまたたき", "観察候補", 100).node;
+	runtime.setQuiet(1);
+	state.next = "curiosity";
+	state.initiative = "self";
+	state.stage = (stage, prompt) => {
+		expect(stage).toBe("curiosity_output");
+		expect(prompt).not.toContain(u.text);
+		const { goal, targetInterestId } = JSON.parse(prompt);
+		expect(targetInterestId ?? null).toBe(state.interestId);
+		return {
+			interpretation: "形を比べる",
+			updates: [],
+			knowledgeUnknownTriages: [],
+			spawns: [
+				{
+					topic: goal,
+					why: "不思議に感じた",
+					axis: "self",
+					origin: "self_thought",
+					derivedFrom: state.interestId,
+				},
+			],
+		};
+	};
+	const signal = controller().signal;
+	try {
+		for (const [id, goal] of [
+			[null, "貝殻の渦の向き"],
+			[seed.id, "大気のゆらぎ"],
+			[dormant.id, "風の向きと砂の波"],
+		] as const) {
+			state.interestId = id;
+			state.think = {
+				goal,
+				waitForInput: false,
+				nextThinkInSec: 37,
+				speech: { ...simple, refs: [u.id] },
+				...(id
+					? {}
+					: { wait: { mode: "partner", sourceId: u.id, until: "交代まで" } }),
+			};
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				rested: false,
+				independent: true,
+				rounds: 2,
+				nextThinkInSec: 37,
+			});
+			expect(
+				JSON.parse(state.thinkPrompt).interests.map(
+					(i: { id: string }) => i.id,
+				),
+			).toContain(dormant.id);
+			expect(
+				store
+					.listInterests()
+					.some((i) => i.topic === goal && i.axis === "self"),
+			).toBeTrue();
+		}
+		expect(store.getInterest(seed.id)?.axis).toBe("bridge");
+		expect(calls.filter((n) => n === "curiosity_output")).toHaveLength(3);
+		expect(calls).not.toContain("optional_work_relevance");
+		expect(calls).not.toContain("knowledge");
+		expect(store.conversation().wait?.sourceId).toBe(u.id);
+		expect(store.draftAsks()).toHaveLength(0);
+		expect(events.at(-1)).toMatchObject({
+			type: "drive_done",
+			requested: "curiosity",
+			executed: "curiosity",
+			independent: true,
+		});
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a self-directed investigation needs no chat source, but cannot borrow a stale request or undo a chosen timer", async () => {
+	const { runtime, state, store, calls, events } = fixture();
+	const old = store.appendChat({
+		role: "user",
+		text: "以前の相談",
+		at: state.time,
+		refs: [],
+	});
+	store.appendChat({
+		role: "user",
+		text: "別の話題",
+		at: state.time,
+		refs: [],
+	});
+	store.addMemory({ text: "私の好きな果物", origin: "user" });
+	state.next = "knowledge";
+	state.initiative = "self";
+	state.think = { goal: "雨粒の形", nextThinkInSec: 51, waitForInput: false };
+	const signal = controller().signal;
+	state.tools = async (req) => {
+		expect(JSON.stringify(req.input)).not.toContain("私の好きな果物");
+		return done();
+	};
+	try {
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: false,
+			independent: true,
+			nextThinkInSec: 51,
+		});
+		state.think.workSourceId = old.id;
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			waitForInput: false,
+			nextThinkInSec: 51,
+		});
+		expect(events.at(-1)).toMatchObject({
+			requested: "knowledge",
+			executed: "rest",
+		});
+		state.think.workSourceId = null;
+		state.think.targetInterestId = "missing";
+		state.think.waitForInput = true;
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			waitForInput: true,
+		});
+		expect(calls.filter((n) => n === "knowledge")).toHaveLength(1);
+		expect(calls).not.toContain("optional_work_relevance");
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a later personal topic has to pass Gate and cannot rely on an invented reference", async () => {
+	const { runtime, store, state, calls } = fixture();
+	const interest = store.spawnInterest({
+		topic: "水滴",
+		why: "形の違い",
+		derivedFrom: null,
+	}).node;
+	store.appendChat({
+		role: "user",
+		text: "ひと区切りだね",
+		at: state.time,
+		refs: [],
+	});
+	const signal = controller().signal;
+	try {
+		await runtime.drive.step(signal);
+		state.initiative = "self";
+		state.next = "ask";
+		state.speech = {
+			kind: "share",
+			topic: "水滴",
+			text: "露の一粒に景色が逆さまに映っていたよ。",
+			refs: ["missing"],
+		};
+		await runtime.drive.step(signal);
+		expect(store.draftAsks()).toHaveLength(0);
+		state.speech.refs = [interest.id];
+		await runtime.drive.step(signal);
+		const drafts = store.draftAsks();
+		expect(drafts).toHaveLength(1);
+		state.gate = async () => ({
+			...gateReply(drafts[0]!.id),
+			decision: "drop",
+			dropIds: [drafts[0]!.id],
+			utterance: null,
+		});
+		expect(
+			(await runtime.executive.evaluateAsks(drafts, speechGate, signal)).status,
+		).not.toBe("spoken");
+		expect(calls.filter((n) => n === "ask_gate")).toHaveLength(1);
+		expect(calls).not.toContain("optional_work_relevance");
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("an early material wake preserves the 120-second plan across a longer rest and a seed can wake input-only sleep", async () => {
+	const rss =
+		"<rss><channel><item><title>雲</title><link>https://example.org/cloud</link><guid>cloud</guid></item></channel></rss>";
+	const { runtime, state, store, events, calls } = fixture({
+		stepDelayMs: null,
+		fetcher: async () => new Response(rss),
+	});
+	const scheduled = () => events.filter((e) => e.type === "drive_scheduled");
+	const target = state.time + 120000;
+	state.think = { nextThinkInSec: 120, waitForInput: false };
+	runtime.start();
+	try {
+		await waitFor(() => scheduled().length === 1);
+		store.addFeed("観察", "https://example.org/feed");
+		state.time += 2000;
+		state.think = { nextThinkInSec: 1800, waitForInput: false };
+		expect(await runtime.pollFeedsNow()).toBe(1);
+		await waitFor(() => scheduled().length === 2);
+		expect(runtime.status().drive.nextThinkAt).toBe(target);
+		state.time = target;
+		state.think = { waitForInput: true };
+		runtime.seedInterest("深海");
+		await waitFor(() => scheduled().length === 3);
+		expect(scheduled().at(-1)).toMatchObject({
+			source: "input",
+			nextThinkAt: null,
+		});
+		runtime.seedInterest("火山");
+		await waitFor(() => scheduled().length === 4);
+		expect(state.thinkPrompt).toContain("火山");
+		expect(calls.filter((n) => n === "think_decision")).toHaveLength(4);
+		expect(events.filter((e) => e.type === "drive_start").at(-1)).toMatchObject(
+			{ trigger: "seed" },
+		);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a self-chosen bridge can continue privately across a reply, keeping its deadline and the partner's turn", async () => {
+	const { runtime, store, state, events, calls } = fixture({
+		stepDelayMs: null,
+	});
+	const bridge = store.spawnInterest({
+		topic: "音の広がり",
+		axis: "bridge",
+		origin: "self_thought",
+		why: "街で確かめたい",
+		derivedFrom: null,
+	}).node;
+	store.appendChat({
+		role: "user",
+		text: "朝は静かだね",
+		at: state.time,
+		refs: [],
+	});
+	state.next = "curiosity";
+	state.initiative = "self";
+	state.interestId = bridge.id;
+	state.think = {
+		goal: "音が響く条件",
+		nextThinkInSec: 120,
+		waitForInput: false,
+	};
+	state.stage = () => ({
+		interpretation: "音の反射を比べたい",
+		spawns: [],
+		updates: [],
+		knowledgeUnknownTriages: [],
+	});
+	const target = state.time + 120000;
+	runtime.start();
+	try {
+		await waitFor(() => runtime.status().drive.nextThinkAt === target);
+		expect(calls).toContain("curiosity_output");
+		state.time += 10000;
+		state.next = "rest";
+		state.initiative = null;
+		state.interestId = null;
+		state.tools = async () => {
+			state.think = {
+				waitForInput: true,
+				wait: {
+					mode: "partner",
+					sourceId: store.latestUserId(),
+					until: "次の発言",
+				},
+			};
+			return done("青い扉を開けた。");
+		};
+		await runtime.submitUserMessage("一行ずつ交代しよう。次は私が書くね");
+		await waitFor(
+			() => events.filter((e) => e.type === "drive_scheduled").length === 2,
+		);
+		expect(runtime.status().drive.nextThinkAt).toBe(target);
+		expect(store.conversation().wait?.mode).toBe("partner");
+		expect(store.getInterest(bridge.id)?.axis).toBe("bridge");
+		expect(store.draftAsks()).toHaveLength(0);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+const conversationInterest = {
+	topic: "橋の響き",
+	why: "材質による違いを確かめたい",
+	derivedFrom: null,
+	axis: "bridge",
+	origin: "user",
+} as const;
+
+for (const mode of ["partner", "listen"] as const) {
+	test(`a question sparked by the user keeps its own deadline across ${mode} and continues silently`, async () => {
+		const { runtime, store, state, events, calls } = fixture({
+			stepDelayMs: null,
+		});
+		const plans = () => events.filter((e) => e.type === "drive_scheduled");
+		const start = state.time;
+		await runtime.submitUserMessage("橋を渡ると音が変わるよ");
+		state.next = "curiosity";
+		state.initiative = "self";
+		state.think = {
+			goal: "響きの違い",
+			nextThinkInSec: 20,
+			waitForInput: false,
+		};
+		state.stage = (name, prompt) => {
+			expect(name).toBe("curiosity_output");
+			expect(JSON.parse(prompt)).not.toHaveProperty("recentChat");
+			return {
+				interpretation: "音を比較",
+				spawns: state.interestId ? [] : [conversationInterest],
+				updates: [],
+				knowledgeUnknownTriages: [],
+			};
+		};
+		runtime.start();
+		try {
+			await waitFor(() => plans().length === 1);
+			expect(plans()[0]?.personalAt).toBe(start + 20000);
+			const bridge = store.listInterests()[0]!;
+			expect(bridge).toMatchObject({
+				...conversationInterest,
+				status: "active",
+			});
+			// A seed wakes the fixture at the model's chosen time without real sleeps.
+			state.time += 20000;
+			state.interestId = bridge.id;
+			state.think = {
+				goal: "継ぎ目と中央の比較",
+				nextThinkInSec: 30,
+				waitForInput: false,
+			};
+			runtime.seedInterest("雲");
+			await waitFor(() => plans().length === 2);
+			expect(plans()[1]?.personalAt).toBe(start + 50000);
+			expect(calls.filter((c) => c === "curiosity_output")).toHaveLength(2);
+			state.time += 5000;
+			state.next = "rest";
+			state.initiative = null;
+			state.interestId = null;
+			state.tools = async () => {
+				state.think = {
+					waitForInput: true,
+					wait: { mode, sourceId: store.latestUserId(), until: "次の発言" },
+				};
+				return done("わかった");
+			};
+			await runtime.submitUserMessage(
+				mode === "partner" ? "次は私の番" : "今は聞いていて",
+			);
+			await waitFor(() => plans().length === 3);
+			expect(plans()[2]).toMatchObject({
+				personalAt: start + 50000,
+				nextThinkAt: start + 50000,
+			});
+			state.time += 25000;
+			state.next = "knowledge";
+			state.initiative = "self";
+			state.interestId = bridge.id;
+			state.think = {
+				goal: "材質の資料を読む",
+				nextThinkInSec: 37,
+				waitForInput: false,
+			};
+			state.tools = async (r) => {
+				expect(r.layer).toBe("knowledge");
+				expect(JSON.stringify(r.input)).toContain(bridge.id);
+				expect(JSON.stringify(r.input)).not.toContain("userMemories");
+				return done();
+			};
+			runtime.seedInterest("地図");
+			await waitFor(() => plans().length === 4);
+			expect(plans()[3]?.personalAt).toBe(start + 87000);
+			expect(store.getInterest(bridge.id)).toMatchObject({
+				...conversationInterest,
+				steps: 1,
+			});
+			expect(store.conversation().wait?.mode).toBe(mode);
+			expect(store.draftAsks()).toHaveLength(0);
+			expect(calls.filter((c) => c !== "memory_consolidation")).toEqual([
+				"executive",
+				"think_decision",
+				"curiosity_output",
+				"think_decision",
+				"curiosity_output",
+				"executive",
+				"think_decision",
+				"think_decision",
+				"knowledge",
+			]);
+			expect(
+				events.some((e) => e.type === "drive_stage" && e.rejectedInterest),
+			).toBeFalse();
+		} finally {
+			await runtime.stop();
+		}
+	});
+}
+
+test("only a visible, live, self-selected bridge can continue privately, without widening speech", async () => {
+	const { runtime, store, state, events, calls } = fixture();
+	const signal = controller().signal;
+	const bridge = store.spawnInterest(conversationInterest).node;
+	const old = store.appendChat({
+		role: "user",
+		text: "前の相談",
+		refs: [],
+		at: state.time,
+	});
+	await runtime.submitUserMessage("別の話をしよう");
+	state.next = "curiosity";
+	state.initiative = "self";
+	state.interestId = bridge.id;
+	state.speech = { ...simple, refs: [store.latestUserId()!, bridge.id] };
+	try {
+		// The first decision still checks the new exchange. Mixed refs cannot
+		// become a paired sentence through a private exploration exemption.
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			independent: false,
+		});
+		expect(store.draftAsks()).toHaveLength(0);
+		const rejection = events.find(
+			(e) => e.type === "drive_stage" && e.rejection,
+		);
+		expect(rejection).toMatchObject({
+			rejection: "invalid_interest",
+			rejectedInterest: {
+				shown: true,
+				exists: true,
+				axis: "bridge",
+				origin: "user",
+				status: "active",
+				initiative: "self",
+				privateTurn: false,
+			},
+		});
+		if (rejection?.type !== "drive_stage") throw Error("missing rejection");
+		expect(JSON.stringify(rejection.rejectedInterest)).not.toContain(
+			bridge.topic,
+		);
+		expect(JSON.stringify(rejection.rejectedInterest)).not.toContain(bridge.id);
+		state.speech = null;
+		store.writeWiki({
+			id: "arrival",
+			title: "新着資料",
+			body: "雲の発生について",
+			refs: ["https://example.org/weather"],
+		});
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			independent: false,
+		});
+		expect(JSON.parse(state.thinkPrompt).newMaterials).toHaveLength(1);
+		expect(state.thinkInstructions).not.toContain("axis=user は本人だけ");
+		const own = store.spawnInterest({
+			...conversationInterest,
+			topic: "潮汐",
+			axis: "self",
+			origin: "self_thought",
+		}).node;
+		const userOnly = store.spawnInterest({
+			...conversationInterest,
+			topic: "通勤",
+			axis: "user",
+		}).node;
+		state.speech = { ...simple, refs: [own.id] };
+		state.next = "ask";
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			independent: false,
+		});
+		expect(state.thinkInstructions).toContain("axis=user は本人だけ");
+		state.speech = null;
+		state.next = "knowledge";
+		for (const fields of [
+			{ initiative: null },
+			{ initiative: "request" },
+			{ initiative: "suggestion" },
+			{ goal: " " },
+			{ workSourceId: old.id },
+			{ targetInterestId: userOnly.id },
+			{ targetInterestId: "missing" },
+		]) {
+			state.think = fields;
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				independent: false,
+				rested: true,
+			});
+		}
+		expect(
+			events.some(
+				(e) => e.type === "drive_stage" && e.rejectedInterest?.exists === false,
+			),
+		).toBeTrue();
+		state.think = {};
+		for (const status of ["dormant", "saturated"] as const) {
+			store.updateInterest(bridge.id, { status });
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				independent: false,
+				rested: true,
+			});
+		}
+		store.updateInterest(bridge.id, { status: "active", at: 1 });
+		for (const topic of [
+			"珊瑚",
+			"飛行場",
+			"夜明け",
+			"望遠鏡",
+			"貝殻",
+			"収穫祭",
+			"釉薬",
+		])
+			store.spawnInterest({ ...conversationInterest, topic, at: state.time });
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: false,
+			rested: true,
+		});
+		expect(state.thinkPrompt).not.toContain(bridge.id);
+		expect(
+			events.some(
+				(e) =>
+					e.type === "drive_stage" &&
+					e.rejectedInterest?.exists &&
+					!e.rejectedInterest.shown,
+			),
+		).toBeTrue();
+		expect(store.forgetMemories(bridge.topic)).toBeGreaterThan(0);
+		expect(store.getInterest(bridge.id)).toBeNull();
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			rested: true,
+			independent: false,
+		});
+		expect(store.draftAsks()).toHaveLength(0);
+		expect(
+			calls.every((c) =>
+				["executive", "think_decision", "memory_consolidation"].includes(c),
+			),
+		).toBeTrue();
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a private bridge can pursue only a shown open question belonging to that same interest", async () => {
+	const { runtime, store, state, calls, events } = fixture();
+	const signal = controller().signal;
+	try {
+		await runtime.submitUserMessage("橋を渡ったよ");
+		await runtime.drive.step(signal);
+		const bridge = store.spawnInterest(conversationInterest).node;
+		const [hidden, other, shown] = [
+			"歩道の振動",
+			"気温の測定",
+			"路面の材質",
+		].map(
+			(question, index) =>
+				store.addKnowledgeUnknown({
+					topic: question,
+					question,
+					why: "観測",
+					interestId: index === 1 ? "elsewhere" : bridge.id,
+				}).unknown!,
+		);
+		state.next = "knowledge";
+		state.initiative = "self";
+		state.interestId = bridge.id;
+		for (const q of [hidden!, other!]) {
+			state.think = { goal: q.question, targetKnowledgeUnknownId: q.id };
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				independent: false,
+				rested: true,
+			});
+		}
+		state.think = {
+			goal: shown!.question,
+			targetKnowledgeUnknownId: shown!.id,
+		};
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: true,
+			rested: false,
+		});
+		store.updateKnowledgeUnknown(shown!.id, "dismissed");
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: false,
+			rested: true,
+		});
+		expect(calls.filter((c) => c === "knowledge")).toHaveLength(1);
+		expect(
+			events.filter(
+				(e) => e.type === "drive_stage" && e.rejection === "invalid_question",
+			),
+		).toHaveLength(3);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a conversational timer followed by input-only rest cannot consume a later personal appointment", async () => {
+	const { runtime, store, state, events, calls } = fixture({
+		stepDelayMs: null,
+	});
+	const plans = () =>
+		events.filter((event) => event.type === "drive_scheduled");
+	const start = state.time;
+	state.next = "curiosity";
+	state.initiative = "self";
+	state.think = {
+		goal: "潮の満ち引き",
+		nextThinkInSec: 120,
+		waitForInput: false,
+	};
+	state.stage = () => ({
+		interpretation: "月の位置と比較したい",
+		spawns: [],
+		updates: [],
+		knowledgeUnknownTriages: [],
+	});
+	runtime.start();
+	try {
+		await waitFor(() => plans().length === 1);
+		expect(runtime.status().drive.nextThinkAt).toBe(start + 120000);
+		state.time = start + 25000;
+		state.next = "rest";
+		state.initiative = null;
+		state.think = { goal: "", nextThinkInSec: 60, waitForInput: false };
+		await runtime.submitUserMessage("散歩に行ってきたよ");
+		await waitFor(() => plans().length === 2);
+		expect(plans()[1]).toMatchObject({
+			nextThinkAt: start + 85000,
+			personalAt: start + 120000,
+		});
+
+		// Advance the fixture clock and wake the same runtime loop without sleeping.
+		state.time = start + 85000;
+		state.think = { waitForInput: true };
+		runtime.seedInterest("海");
+		await waitFor(() => plans().length === 3);
+		expect(runtime.status().drive.nextThinkAt).toBe(start + 120000);
+		expect(state.thinkInstructions).not.toContain("自分で決めた探索の再開時刻");
+
+		state.time = start + 120000;
+		runtime.seedInterest("月");
+		await waitFor(() => plans().length === 4);
+		expect(state.thinkInstructions).toContain("自分で決めた探索の再開時刻");
+		expect(plans().at(-1)).toMatchObject({
+			source: "input",
+			nextThinkAt: null,
+		});
+		expect(calls.filter((c) => c === "think_decision")).toHaveLength(4);
+		expect(store.draftAsks()).toHaveLength(0);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("a self-chosen visible question needs no parent interest or conversation, even while listening", async () => {
+	const { runtime, store, state, calls, events } = fixture();
+	const user = store.appendChat({
+		role: "user",
+		text: "私の話を聞いて",
+		at: state.time,
+		refs: [],
+	});
+	store.addMemory({ origin: "user", text: "個人用の覚え書き" });
+	const unbound = store.addKnowledgeUnknown({
+		topic: "霜柱",
+		question: "地中の水はどのように氷に供給されるか",
+		why: "観察から生まれた問い",
+	}).unknown!;
+	const signal = controller().signal;
+	const wait = {
+		mode: "listen",
+		sourceId: user.id,
+		until: "話が終わるまで",
+	} as const;
+	state.next = "knowledge";
+	state.initiative = "self";
+	state.think = {
+		goal: unbound.question,
+		targetKnowledgeUnknownId: unbound.id,
+		wait,
+	};
+	state.tools = async (req) => {
+		const data = JSON.stringify(req.input);
+		expect(data).toContain(unbound.id);
+		expect(data).not.toContain("個人用の覚え書き");
+		return done();
+	};
+	try {
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: true,
+			rested: false,
+		});
+		expect(state.thinkPrompt).toContain("個人用の覚え書き");
+		store.updateKnowledgeUnknown(unbound.id, "pursue");
+		state.think = {
+			goal: "別の実験を探す",
+			targetKnowledgeUnknownId: unbound.id,
+		};
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: true,
+			rested: false,
+		});
+		expect(state.thinkPrompt).not.toContain("個人用の覚え書き");
+		expect(store.conversation().wait).toEqual(wait);
+		expect(calls.filter((c) => c === "knowledge")).toHaveLength(2);
+		expect(calls).not.toContain("optional_work_relevance");
+		expect(store.draftAsks()).toHaveLength(0);
+		store.updateKnowledgeUnknown(unbound.id, "dismissed");
+		expect(await runtime.drive.step(signal)).toMatchObject({
+			independent: false,
+			rested: true,
+		});
+		expect(
+			events.some(
+				(e) => e.type === "drive_stage" && e.rejection === "invalid_question",
+			),
+		).toBeTrue();
+		expect(calls.filter((c) => c === "knowledge")).toHaveLength(2);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("unrelated, stale, hidden and mismatched questions cannot be promoted to personal work", async () => {
+	const { runtime, store, state, calls } = fixture();
+	const old = store.appendChat({
+		role: "user",
+		text: "先週の話",
+		at: state.time,
+		refs: [],
+	});
+	store.appendChat({
+		role: "user",
+		text: "今日は別の話",
+		at: state.time,
+		refs: [],
+	});
+	const unknowns = [
+		"湖に映る空の明るさ",
+		"地震の初期微動の距離減衰",
+		"卵の殻の強度",
+	].map(
+		(question) =>
+			store.addKnowledgeUnknown({ topic: question, question, why: "実験" })
+				.unknown!,
+	);
+	const interest = store.seedInterest("自転車", "試す").node;
+	state.next = "knowledge";
+	state.initiative = "self";
+	const signal = controller().signal;
+	try {
+		for (const fields of [
+			{ targetKnowledgeUnknownId: unknowns[0]!.id },
+			{ targetKnowledgeUnknownId: unknowns[1]!.id, workSourceId: old.id },
+			{
+				targetKnowledgeUnknownId: unknowns[2]!.id,
+				targetInterestId: interest.id,
+			},
+			{ targetKnowledgeUnknownId: unknowns[2]!.id, initiative: "request" },
+		]) {
+			state.think = { ...fields, goal: "問いを深める" };
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				rested: true,
+				independent: false,
+			});
+		}
+		expect(calls).not.toContain("knowledge");
+	} finally {
+		await runtime.stop();
+	}
 });

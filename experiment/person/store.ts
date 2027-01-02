@@ -11,7 +11,12 @@ import {
 import { join, resolve } from "node:path";
 import { createExperienceBook, experienceStateSchema } from "./experience.ts";
 import { sandboxFileVersion } from "./sandbox.ts";
-import { withdrawal } from "./withdrawal.ts";
+import {
+	withdrawal,
+	withinScope,
+	separateRequest,
+	type WithdrawalApproval,
+} from "./withdrawal.ts";
 import { createMemoryIndex } from "./memory-index.ts";
 import { rankByRelevance, textSimilarity } from "./search.ts";
 import {
@@ -421,7 +426,7 @@ export interface PersonStore {
 		queryOrId: string,
 		turnId?: string,
 		fragments?: readonly string[],
-		remaining?: string,
+		approval?: WithdrawalApproval,
 	): { count: number; remaining?: string };
 	readonly withdrawalRevision: number;
 	onWithdrawal(fn: () => void): () => void;
@@ -626,6 +631,9 @@ export interface PersonStore {
 		readonly calls: number;
 		readonly usd: number;
 		readonly reservedUsd: number;
+		readonly inputTokens: number;
+		readonly cacheReadTokens: number;
+		readonly cacheWriteTokens: number;
 	};
 }
 
@@ -664,7 +672,21 @@ export function createPersonStore(
 	const reservationsPath = join(root, "reservations.json");
 	// One writer per Person store. Reserve synchronously before starting any HTTP.
 	// A crash between usage append and release may overcount, never undercount.
-	let totals: { calls: number; usd: number } | undefined;
+	const emptyUsage = () => ({
+		calls: 0,
+		usd: 0,
+		inputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+	});
+	let totals: ReturnType<typeof emptyUsage> | undefined;
+	function accumulate(summary: ReturnType<typeof emptyUsage>, row: UsageRow) {
+		summary.calls++;
+		summary.usd += row.usd;
+		summary.inputTokens += row.inputTokens ?? 0;
+		summary.cacheReadTokens += row.cacheReadTokens ?? 0;
+		summary.cacheWriteTokens += row.cacheWriteTokens ?? 0;
+	}
 	const usage = () => {
 		if (!totals) {
 			const rows: UsageRow[] = existsSync(usagePath)
@@ -673,13 +695,13 @@ export function createPersonStore(
 						.filter(Boolean)
 						.map((l) => JSON.parse(l))
 				: [];
-			let usd = 0;
+			const summary = emptyUsage();
 			for (const row of rows) {
 				if (!Number.isFinite(row.usd) || row.usd < 0)
 					throw Error("invalid_usage");
-				usd += row.usd;
+				accumulate(summary, row);
 			}
-			totals = { calls: rows.length, usd };
+			totals = summary;
 		}
 		return totals;
 	};
@@ -1553,9 +1575,11 @@ export function createPersonStore(
 		forgetMemories(queryOrId, turnId, fragments) {
 			return this.withdrawForTurn(queryOrId, turnId, fragments).count;
 		},
-		withdrawForTurn(queryOrId, turnId, fragments = [], remaining) {
+		withdrawForTurn(queryOrId, turnId, fragments = [], approval) {
 			const q = queryOrId.trim().toLowerCase();
 			if (!q || withdrawn.has(q)) return { count: 0 };
+			if (turnId && (!approval || this.latestUserId() !== turnId))
+				return { count: 0 };
 			const rows = loadMemories();
 			const ids = new Set(rows.map((r) => r.id));
 			const all = [
@@ -1564,6 +1588,13 @@ export function createPersonStore(
 			];
 			const chat = loadChat().filter((m) => !withdrawn.has(m.id));
 			const plan = withdrawal(q, all, chat, loadWikiNotes(), turnId, fragments);
+			let remaining: string | undefined;
+			if (approval) {
+				const user = chat.find((m) => m.id === turnId);
+				if (!user || !withinScope(approval, user, all, chat, plan.ids, q))
+					return { count: 0 };
+				remaining = separateRequest(user.text, approval);
+			}
 			const selected = all.filter((r) => !r.forgotten && plan.ids.has(r.id));
 			const { contains } = plan;
 			const related = (value: { id: string }) =>
@@ -2352,8 +2383,7 @@ export function createPersonStore(
 				throw Error("invalid_settlement");
 			const summary = usage();
 			appendJsonl(usagePath, row);
-			summary.calls++;
-			summary.usd += row.usd;
+			accumulate(summary, row);
 			if (reservation) {
 				delete pending[reservation];
 				writeJsonAtomic(reservationsPath, pending);

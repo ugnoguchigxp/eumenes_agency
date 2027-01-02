@@ -7,6 +7,11 @@ import type {
 } from "./types.ts";
 import { textSimilarity } from "./search.ts";
 
+// Reuse in the existing generation calls. Never turn this into a gate for
+// exploration, a promised report, a correction, or a permission request.
+export const conversationalFollowup =
+	"任意の雑談では、直前の返答と同じ共感や要約、相手の話の言い換えを前置きにも使わない。新しく浮かんだ自分の感情・連想・気づき・疑問や一緒に試せることが残れば、そこから自然に話し始める。無理に質問を作らない。";
+
 export function readingIntervalMs(intervalSec: number, textLength: number) {
 	return intervalSec > 0
 		? Math.max(

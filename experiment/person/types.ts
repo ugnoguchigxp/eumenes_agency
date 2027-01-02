@@ -265,6 +265,8 @@ export type SpeechPurpose = "question" | "permission" | "share" | "report";
 
 export interface ChatTurn {
 	readonly replyTo?: string;
+	// A receipt only. No subject, source text, value or lookup key.
+	readonly withdrawalCompleted?: true;
 	readonly askId?: string;
 	readonly purpose?: SpeechPurpose;
 	readonly proposalId?: string;
@@ -331,6 +333,7 @@ export type DriveTrigger =
 	| "research"
 	| "input"
 	| "approval"
+	| "seed"
 	| "material"
 	| "resume"
 	| "retry"
@@ -346,6 +349,23 @@ export type DriveEvent =
 	  }
 	| {
 			readonly type: "drive_stage";
+			readonly rejection?:
+				| "unrelated"
+				| "verification_unavailable"
+				| "invalid_source"
+				| "unavailable_task"
+				| "invalid_question"
+				| "invalid_interest"
+				| "missing_source";
+			readonly rejectedInterest?: {
+				readonly shown: boolean;
+				readonly exists: boolean;
+				readonly axis: InterestAxis | null;
+				readonly origin: Origin | null;
+				readonly status: InterestStatus | null;
+				readonly initiative: ThinkDecisionOutput["initiative"];
+				readonly privateTurn: boolean;
+			};
 			readonly turn?: {
 				readonly wait: NonNullable<ConversationState["wait"]>["mode"] | null;
 				readonly sourceValid: boolean | null;
@@ -379,6 +399,9 @@ export type DriveEvent =
 	  }
 	| {
 			readonly type: "drive_done";
+			readonly requested?: ThinkDecisionOutput["nextAction"] | "verify";
+			readonly executed?: ThinkDecisionOutput["nextAction"] | "verify";
+			readonly independent?: boolean;
 			readonly at: number;
 			readonly rested: boolean;
 			readonly aborted: boolean;
@@ -387,6 +410,7 @@ export type DriveEvent =
 	| {
 			readonly type: "drive_scheduled";
 			readonly at: number;
+			readonly personalAt?: number;
 			readonly nextThinkAt: number | null;
 			readonly source: "think" | "fixed" | "research" | "input";
 	  }
@@ -559,7 +583,8 @@ export const thinkDecisionSchema = z.strictObject({
 	// Defaults support replaying decisions produced before scheduling existed.
 	nextThinkInSec: z.number().int().min(1).max(86400).prefault(8),
 	workSourceId: z.string().nullable().prefault(null),
-	waitForInput: z.boolean().prefault(false),
+	// Missing on old decisions: a rejected, stale request has no valid retry.
+	waitForInput: z.boolean().nullable().prefault(null),
 	initiative: z
 		.enum(["self", "suggestion", "request"])
 		.nullable()
@@ -583,26 +608,24 @@ export const thinkDecisionSchema = z.strictObject({
 });
 export type ThinkDecisionOutput = z.infer<typeof thinkDecisionSchema>;
 
+const interestSpawn = z.strictObject({
+	topic: z.string().min(1).max(120),
+	why: z.string().min(1).max(300),
+	axis: z.enum(interestAxes),
+	derivedFrom: z.string().nullable(),
+	origin: z.enum([
+		"user",
+		"web",
+		"feed",
+		"sandbox",
+		"self_thought",
+		"hypothesis",
+	]),
+});
+const maxSpawns = 4;
 export const curiosityOutputSchema = z.strictObject({
 	interpretation: z.string().min(1).max(500),
-	spawns: z
-		.array(
-			z.strictObject({
-				topic: z.string().min(1).max(120),
-				why: z.string().min(1).max(300),
-				axis: z.enum(interestAxes),
-				derivedFrom: z.string().nullable(),
-				origin: z.enum([
-					"user",
-					"web",
-					"feed",
-					"sandbox",
-					"self_thought",
-					"hypothesis",
-				]),
-			}),
-		)
-		.max(4),
+	spawns: z.array(interestSpawn).max(maxSpawns),
 	updates: z
 		.array(
 			z.strictObject({
@@ -624,6 +647,18 @@ export const curiosityOutputSchema = z.strictObject({
 		.max(6),
 });
 export type CuriosityOutput = z.infer<typeof curiosityOutputSchema>;
+
+// A private investigation can start from something the user said, but
+// cannot establish a new interest on the user's behalf.
+export const independentCuriosityOutputSchema = curiosityOutputSchema.extend({
+	spawns: z
+		.array(
+			interestSpawn.extend({
+				axis: interestSpawn.shape.axis.exclude(["user"]),
+			}),
+		)
+		.max(maxSpawns),
+});
 
 export const knowledgeEditorialSchema = z.strictObject({
 	advanced: z.boolean().prefault(false),

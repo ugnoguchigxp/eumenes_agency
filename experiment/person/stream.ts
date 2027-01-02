@@ -8,6 +8,9 @@ import type {
 export type TurnProgress =
 	| { kind: "thinking" }
 	| { kind: "tool"; name: string }
+	// Only a display that can erase text may show an uncommitted tool round.
+	| { kind: "preview"; delta: string }
+	| { kind: "discard" }
 	| { kind: "summary" | "reply"; delta: string };
 export type ProgressSink = (event: TurnProgress) => void;
 

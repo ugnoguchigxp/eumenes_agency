@@ -20,6 +20,7 @@ import type { UsageLayer, SearchSource } from "./types.ts";
 
 const searchFee = 0.01;
 const maxSearch = 3;
+const shortCache = { type: "ephemeral", ttl: "5m" } as const;
 const effort = (level: ToolTurnRequest["effort"]) =>
 	level === "none" || level === "minimal" ? "low" : level;
 const maxOutput = (n: number, level: ToolTurnRequest["effort"]) =>
@@ -28,7 +29,48 @@ const maxOutput = (n: number, level: ToolTurnRequest["effort"]) =>
 		n + (level === "medium" ? 4000 : level === "low" ? 2800 : 6000),
 	);
 
-function messages(items: readonly ToolContinuationItem[]) {
+// Prefix hints describe boundaries in this request only. Never replay a stored
+// block (in particular, after a withdrawal or a change in source material).
+function cachedBlocks(
+	text: string,
+	prefix?: string,
+	cacheEnd = false,
+): Anthropic.TextBlockParam[] {
+	if (
+		!prefix?.trim() ||
+		!text.startsWith(prefix) ||
+		!text.slice(prefix.length).trim()
+	)
+		return [{ type: "text", text, cache_control: shortCache }];
+	return [
+		{
+			type: "text",
+			text: text.slice(0, prefix.length),
+			cache_control: shortCache,
+		},
+		{
+			type: "text",
+			text: text.slice(prefix.length),
+			...(cacheEnd ? { cache_control: shortCache } : {}),
+		},
+	];
+}
+
+function referenceBlocks(text: string, prefix?: string) {
+	// Split only at the JSON field boundary generated for this request.
+	if (
+		!prefix?.endsWith(",") ||
+		!text.startsWith(prefix) ||
+		!text.slice(prefix.length).trim()
+	)
+		return undefined;
+	return cachedBlocks(text, prefix);
+}
+
+function messages(
+	items: readonly ToolContinuationItem[],
+	prefix?: ToolTurnRequest["cachePrefix"],
+) {
 	const result: Anthropic.MessageParam[] = [];
 	function push(
 		role: "user" | "assistant",
@@ -39,7 +81,7 @@ function messages(items: readonly ToolContinuationItem[]) {
 			prior.content.push(block);
 		else result.push({ role, content: [block] });
 	}
-	for (const item of items) {
+	for (const [i, item] of items.entries()) {
 		if (item.type === "function_call") {
 			push("assistant", {
 				type: "tool_use",
@@ -62,7 +104,18 @@ function messages(items: readonly ToolContinuationItem[]) {
 			(item.role === "user" || item.role === "assistant") &&
 			typeof item.content === "string"
 		) {
-			push(item.role, { type: "text", text: item.content });
+			if (i === 0 && item.role === "user" && prefix?.history === 0) {
+				const blocks = referenceBlocks(item.content, prefix.firstUser);
+				if (blocks) {
+					for (const block of blocks) push("user", block);
+					continue;
+				}
+			}
+			push(item.role, {
+				type: "text",
+				text: item.content,
+				...(i + 1 === prefix?.history ? { cache_control: shortCache } : {}),
+			});
 		} else throw Error("unsupported_person_message");
 	}
 	return result;
@@ -91,6 +144,7 @@ export function createHaikuClient(input: {
 		});
 	if (!Number.isFinite(input.maxUsd) || input.maxUsd < 0)
 		throw Error("invalid budget");
+	const cache = input.model === "claude-haiku-5-5";
 	async function send(
 		layer: UsageLayer,
 		params: Anthropic.MessageCreateParamsNonStreaming,
@@ -100,7 +154,12 @@ export function createHaikuClient(input: {
 		signal.throwIfAborted();
 		const searches = layer === "search" ? maxSearch : 0;
 		const ceiling =
-			maximumCallUsd("anthropic", input.model, params.max_tokens, "disabled") +
+			maximumCallUsd(
+				"anthropic",
+				input.model,
+				params.max_tokens,
+				cache ? "possible" : "disabled",
+			) +
 			searches * searchFee;
 		const reservation = input.store.reserveUsage(ceiling, input.maxUsd);
 		if (typeof reservation === "number")
@@ -109,19 +168,26 @@ export function createHaikuClient(input: {
 		if (display?.onProgress) {
 			const progress = display.onProgress;
 			const stream = client.messages.stream(params, { signal });
-			// A text block can precede a tool call. Wait for the completed round
-			// when tools are available so provisional text never appears as a reply.
-			if (!display.holdReport && display.tools.length === 0) {
+			// Text can precede a tool_use block. Only the terminal may preview it.
+			// A pending report must pass the delivery check before any display.
+			if (!display.holdReport) {
+				const kind = display.tools.length ? "preview" : "reply";
+				let toolStarted = false;
 				const decode = display.replySchema ? replyDecoder() : undefined;
 				stream.on("streamEvent", (e) => {
+					if (signal.aborted || toolStarted) return;
 					if (
-						signal.aborted ||
-						e.type !== "content_block_delta" ||
-						e.delta.type !== "text_delta"
-					)
+						e.type === "content_block_start" &&
+						e.content_block.type === "tool_use"
+					) {
+						toolStarted = true;
+						progress({ kind: "discard" });
+						return;
+					}
+					if (e.type !== "content_block_delta" || e.delta.type !== "text_delta")
 						return;
 					const delta = decode ? decode(e.delta.text) : e.delta.text;
-					if (delta) progress({ kind: "reply", delta });
+					if (delta) progress({ kind, delta });
 				});
 			}
 			response = await stream.finalMessage();
@@ -131,6 +197,11 @@ export function createHaikuClient(input: {
 		if (response.model !== input.model) throw Error("usage_model_mismatch");
 		if (!response.usage) throw Error("missing_usage");
 		const u = anthropicUsage(response.model, response.usage, response.id);
+		// Some streams report only the aggregate. All requested writes here use 5m.
+		if (cache && u.cacheWriteTokens)
+			u.cacheWrite5mTokens =
+				response.usage.cache_creation?.ephemeral_5m_input_tokens ??
+				u.cacheWriteTokens;
 		const count = response.usage.server_tool_use?.web_search_requests ?? 0;
 		if (!Number.isSafeInteger(count) || count < 0 || count > searches)
 			throw Error("invalid_search_usage");
@@ -147,13 +218,20 @@ export function createHaikuClient(input: {
 	const base = { model: input.model, service_tier: "standard_only" } as const;
 	return {
 		async completeTools(req, signal) {
+			// At most four breakpoints: shared tools, system, history, and the
+			// moving end of the tool loop. A final tool-free call has no next round.
+			const prefix = cache ? req.cachePrefix : undefined;
+			const sharedTools = prefix?.tools ?? req.tools.length;
 			const { response, usd } = await send(
 				req.layer,
 				{
 					...base,
 					max_tokens: maxOutput(req.maxOutputTokens ?? 1500, req.effort),
-					system: req.instructions,
-					messages: messages(req.input),
+					system: cache
+						? cachedBlocks(req.instructions, prefix?.instructions)
+						: req.instructions,
+					messages: messages(req.input, prefix),
+					...(cache && req.tools.length ? { cache_control: shortCache } : {}),
 					output_config: {
 						effort: effort(req.effort),
 						...(req.replySchema
@@ -162,10 +240,13 @@ export function createHaikuClient(input: {
 					},
 					...(req.tools.length
 						? {
-								tools: req.tools.map((t) => ({
+								tools: req.tools.map((t, i) => ({
 									name: t.name,
 									description: t.description,
 									input_schema: t.parameters as Anthropic.Tool.InputSchema,
+									...(cache && i + 1 === sharedTools
+										? { cache_control: shortCache }
+										: {}),
 								})),
 								...(req.parallelToolCalls === false
 									? {
@@ -199,12 +280,17 @@ export function createHaikuClient(input: {
 			return { text: textOf(response), toolCalls, opaqueOutput, usd };
 		},
 		async completeStructured(req, signal) {
+			const content = cache
+				? (referenceBlocks(req.prompt, req.cachePromptPrefix) ?? req.prompt)
+				: req.prompt;
 			const { response, usd } = await send(
 				req.layer,
 				{
 					...base,
-					system: req.instructions,
-					messages: [{ role: "user", content: req.prompt }],
+					system: cache
+						? cachedBlocks(req.instructions, req.cacheInstructionsPrefix, true)
+						: req.instructions,
+					messages: [{ role: "user", content }],
 					max_tokens: maxOutput(req.maxOutputTokens ?? 900, req.effort),
 					output_config: {
 						effort: effort(req.effort),
@@ -219,14 +305,17 @@ export function createHaikuClient(input: {
 			return { value: parsed.data, usd };
 		},
 		async webSearch(query, signal) {
+			// With caching enabled, Claude also caches server tool results between
+			// successive searches inside this single request.
+			const system =
+				"今日は " +
+				input.today() +
+				" です。Web 検索で確認した事実・数字・日付・固有名詞と不確かな点を分け、参照URLを添えて簡潔な日本語でまとめてください。";
 			const { response } = await send(
 				"search",
 				{
 					...base,
-					system:
-						"今日は " +
-						input.today() +
-						" です。Web 検索で確認した事実・数字・日付・固有名詞と不確かな点を分け、参照URLを添えて簡潔な日本語でまとめてください。",
+					system: cache ? cachedBlocks(system) : system,
 					messages: [{ role: "user", content: query }],
 					max_tokens: maxOutput(2500, "low"),
 					output_config: { effort: "low" },

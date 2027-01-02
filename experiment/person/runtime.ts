@@ -35,6 +35,15 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
+function delayMs(seconds: number | undefined) {
+	return seconds !== undefined &&
+		Number.isInteger(seconds) &&
+		seconds >= 1 &&
+		seconds <= 86400
+		? seconds * 1000
+		: 8000;
+}
+
 // A deadline that passed during this step was not visible to its Think.
 // A previously due, unselected task must not create a zero-delay loop.
 export function scheduleThink(
@@ -52,14 +61,7 @@ export function scheduleThink(
 		waitForInput &&
 		fixedMs === null &&
 		!scheduled.some((task) => (task.waitUntil ?? 0) <= now);
-	const delay =
-		fixedMs ??
-		(seconds !== undefined &&
-		Number.isInteger(seconds) &&
-		seconds >= 1 &&
-		seconds <= 86400
-			? seconds * 1000
-			: 8000);
+	const delay = fixedMs ?? delayMs(seconds);
 	let nextThinkAt: number | null = wait ? null : now + delay;
 	let source: "input" | "research" | "think" | "fixed" = wait
 		? "input"
@@ -89,6 +91,7 @@ export interface PersonRuntime {
 	pause(): void;
 	resume(): void;
 	setQuiet(minutes: number): void;
+	seedInterest(topic: string): ReturnType<PersonStore["seedInterest"]>;
 	approveDevelopment(id: string, reason?: string): DevProposal | null;
 	rejectDevelopment(id: string, reason?: string): DevProposal | null;
 	setUserTyping(typing: boolean): void;
@@ -152,6 +155,10 @@ export function createPersonRuntime(input: {
 	let lastStage: DriveStage | null = null;
 	let lastStepAt: number | null = null;
 	let nextThinkAt: number | null = null;
+	// An earlier conversational wake must not replace the time Person chose
+	// for its own work. Keep one deadline of each kind and use one timer.
+	let appointment: number | undefined;
+	let personalAt: number | undefined;
 	let waitingForInput = false;
 	let wakeGeneration = 0;
 	let lastThought: string | null = null;
@@ -170,6 +177,10 @@ export function createPersonRuntime(input: {
 
 	let trigger: DriveTrigger = "start";
 	const wakeLoop = (reason: DriveTrigger) => {
+		if (reason === "resume" || reason === "withdrawal") {
+			personalAt = undefined;
+			appointment = undefined;
+		} else if (reason === "input") appointment = undefined;
 		trigger = reason;
 		nextThinkAt = null;
 		waitingForInput = false;
@@ -785,6 +796,9 @@ export function createPersonRuntime(input: {
 			nextThinkAt = null;
 			const generation = wakeGeneration;
 			const startedAt = now();
+			if (appointment !== undefined && appointment <= startedAt)
+				appointment = undefined;
+			const personalDue = personalAt !== undefined && personalAt <= startedAt;
 			const ac = new AbortController();
 			driveAbort = ac;
 			const onLifeAbort = () => ac.abort();
@@ -792,17 +806,13 @@ export function createPersonRuntime(input: {
 
 			driveRunning = true;
 			try {
-				const res = await drive.step(ac.signal);
+				const res = await drive.step(ac.signal, personalDue);
 				delegatedResearch?.sync();
-				if (
-					signal.aborted ||
-					ac.signal.aborted ||
-					res.aborted ||
-					generation !== wakeGeneration
-				)
-					continue;
+				if (signal.aborted || ac.signal.aborted || res.aborted) continue;
+				// An interrupted decision never consumed the personal wake.
+				if (personalDue) personalAt = undefined;
 				lastStepAt = now();
-				const planned = scheduleThink(
+				let planned = scheduleThink(
 					lastStepAt,
 					startedAt,
 					res.nextThinkInSec,
@@ -810,10 +820,32 @@ export function createPersonRuntime(input: {
 					input.store.research(),
 					res.waitForInput,
 				);
+				if (input.config.stepDelayMs === null && !res.waitForInput) {
+					const at = lastStepAt + delayMs(res.nextThinkInSec);
+					if (res.independent)
+						personalAt = Math.min(personalAt ?? Infinity, at);
+					else appointment = Math.min(appointment ?? Infinity, at);
+				}
+				// An event that arrived during this step still gets its own turn.
+				if (generation !== wakeGeneration) continue;
+				const earlier = Math.min(
+					appointment ?? Infinity,
+					personalAt ?? Infinity,
+				);
+				if (earlier < (planned.nextThinkAt ?? Infinity))
+					planned = {
+						source: "think",
+						nextThinkAt: Math.max(lastStepAt, earlier),
+					};
 				trigger = planned.source;
 				nextThinkAt = planned.nextThinkAt;
 				waitingForInput = planned.source === "input";
-				emit({ type: "drive_scheduled", at: lastStepAt, ...planned });
+				emit({
+					type: "drive_scheduled",
+					at: lastStepAt,
+					...planned,
+					...(personalAt !== undefined ? { personalAt } : {}),
+				});
 				if (planned.nextThinkAt !== null && planned.nextThinkAt <= lastStepAt)
 					await waitWakeOrTimeout(0, signal);
 				lastError = null;
@@ -946,6 +978,15 @@ export function createPersonRuntime(input: {
 		setQuiet,
 		approveDevelopment,
 		rejectDevelopment,
+		seedInterest(topic) {
+			const result = input.store.seedInterest(
+				topic,
+				"ユーザーが /seed で追加",
+				now(),
+			);
+			wakeLoop("seed");
+			return result;
+		},
 
 		setUserTyping(typing) {
 			if (userTyping === typing) return;

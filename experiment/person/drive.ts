@@ -23,9 +23,13 @@ export interface DriveEngine {
 	readonly memory: ReturnType<typeof createMemoryAgent>;
 	hasNewMaterial(): boolean;
 	markReviewed(refs: readonly string[]): void;
-	step(signal: AbortSignal): Promise<{
+	step(
+		signal: AbortSignal,
+		personalDue?: boolean,
+	): Promise<{
 		readonly rested: boolean;
 		readonly nextThinkInSec?: number;
+		readonly independent?: boolean;
 		readonly waitForInput?: boolean;
 		readonly aborted: boolean;
 		readonly rounds: number;
@@ -62,25 +66,12 @@ export function createDriveEngine(input: {
 	const materials = observeResearchMaterials(input.store);
 	const recentQueries: string[] = [];
 	const recentActions: string[] = [];
-	const recentMainStages: string[] = [];
 	let activitySeq = 0;
-	let consecutiveKnowledge = 0;
-	let consecutiveCuriosity = 0;
+	const recentWork: (string | null)[] = [];
 	let lastUser: string | null = null;
 	let assessed: string | null = null;
 	let askAttempts = 0;
 	let lastSpeech: string | undefined;
-
-	const stageMix = (): Record<string, number> => {
-		const counts: Record<string, number> = {};
-		for (const s of recentMainStages) counts[s] = (counts[s] ?? 0) + 1;
-		return counts;
-	};
-
-	const rememberMainStage = (stage: string) => {
-		recentMainStages.push(stage);
-		if (recentMainStages.length > 8) recentMainStages.shift();
-	};
 
 	const emitWithHook = (event: DriveEvent) => {
 		input.emit(event);
@@ -113,6 +104,7 @@ export function createDriveEngine(input: {
 	input.store.onWithdrawal(() => {
 		for (const ac of active) ac.abort();
 		recentQueries.length = recentActions.length = 0;
+		recentWork.length = 0;
 		memory.cancel();
 	});
 
@@ -123,7 +115,7 @@ export function createDriveEngine(input: {
 		recentQueries,
 		recentActions,
 
-		async step(parent) {
+		async step(parent, personalDue = false) {
 			const ac = new AbortController();
 			const signal = AbortSignal.any([ac.signal, parent]);
 			const revision = input.store.withdrawalRevision;
@@ -140,8 +132,7 @@ export function createDriveEngine(input: {
 			if (user !== lastUser) {
 				lastUser = user;
 				askAttempts = 0;
-				consecutiveKnowledge = 0;
-				consecutiveCuriosity = 0;
+				recentWork.length = 0;
 			}
 
 			input.emit({
@@ -171,6 +162,8 @@ export function createDriveEngine(input: {
 				const verifyUserId = input.verification?.userId();
 				const {
 					decision,
+					independent,
+					requested,
 					rounds: thinkRounds,
 					targetInterest,
 					targetKnowledgeUnknown,
@@ -184,8 +177,8 @@ export function createDriveEngine(input: {
 					luna: input.luna,
 					config: input.config,
 					recentActions,
-					recentStageMix: stageMix(),
 					askPressure,
+					personalDue,
 					...(verifyUserId ? { verifyUserId } : {}),
 					allowSpeech:
 						!turnTaken &&
@@ -226,7 +219,6 @@ export function createDriveEngine(input: {
 
 				// Code guards:
 				// - Never enter [dev] without an approved proposal.
-				// - Enforce balanced Drive mix so [knowledge] cannot dominate (cap consecutive & rolling window).
 				const stillHasApprovedDev = input.store
 					.listDevProposals()
 					.some((p) => authorized(p, input.sandbox.dir, now()));
@@ -240,48 +232,43 @@ export function createDriveEngine(input: {
 					(input.shouldDraftAsk
 						? input.shouldDraftAsk()
 						: input.store.draftAsks().length < 2);
-				const untriagedCount = input.store.listKnowledgeUnknowns([
-					"open",
-				]).length;
-				const knowledgeInLast5 = recentMainStages
-					.slice(-5)
-					.filter((s) => s === "knowledge").length;
-				const curiosityInLast5 = recentMainStages
-					.slice(-5)
-					.filter((s) => s === "curiosity").length;
-				let chosen =
-					decision.nextAction === "dev" && !stillHasApprovedDev
-						? "ask"
-						: decision.nextAction;
-
-				if (decision.nextAction === "dev" && !stillHasApprovedDev) {
+				let chosen = decision.nextAction;
+				// Detect a repeated operation, not a quota for a kind of thought.
+				// Distinct questions and promised work never change phase here.
+				const key =
+					!research &&
+					!researchMaterial &&
+					(chosen === "knowledge" || chosen === "curiosity")
+						? JSON.stringify([
+								chosen,
+								decision.initiative,
+								decision.workSourceId,
+								decision.targetInterestId,
+								decision.targetKnowledgeUnknownId,
+								decision.goal.trim(),
+							])
+						: null;
+				if (chosen === "dev" && !stillHasApprovedDev) {
+					chosen = "ask";
 					rememberAction("[think] dev -> ask (approval required)");
 				} else if (
-					chosen === "knowledge" &&
-					// A due user commitment has already been selected by Think.
-					// The mix limit only balances discretionary exploration.
-					!research &&
-					(consecutiveKnowledge >= 2 ||
-						knowledgeInLast5 >= 3 ||
-						(consecutiveKnowledge >= 1 && untriagedCount >= 2))
+					key &&
+					((recentWork.at(-1) === key && recentWork.at(-2) === key) ||
+						recentWork.filter((previous) => previous === key).length >= 3)
 				) {
-					if (untriagedCount > 0) {
-						chosen = "curiosity";
-					} else {
-						chosen = "rest";
-					}
-					rememberAction(`[think] knowledge balance -> ${chosen}`);
-				} else if (
-					chosen === "curiosity" &&
-					untriagedCount === 0 &&
-					(consecutiveCuriosity >= 2 || curiosityInLast5 >= 3)
-				) {
-					if (consecutiveKnowledge < 2 && knowledgeInLast5 < 3) {
-						chosen = "knowledge";
-					} else {
-						chosen = "rest";
-					}
-					rememberAction(`[think] curiosity balance -> ${chosen}`);
+					// Legacy decisions with no source or initiative can still
+					// leave a repeated ideation loop by gathering evidence.
+					chosen =
+						chosen === "curiosity" &&
+						!independent &&
+						!decision.initiative &&
+						!decision.workSourceId &&
+						!input.store.listKnowledgeUnknowns(["open"]).length
+							? "knowledge"
+							: "rest";
+					rememberAction(
+						`[think] repeated ${decision.nextAction} -> ${chosen}`,
+					);
 				}
 
 				// An unresolved draft already has its own delivery path. Give a
@@ -296,14 +283,6 @@ export function createDriveEngine(input: {
 					askAttempts = 0;
 					rememberAction("[rest] 問い直しを保留。別の具体的な行動を優先");
 				}
-				if (chosen !== "knowledge") {
-					consecutiveKnowledge = 0;
-				}
-				if (chosen !== "curiosity") {
-					consecutiveCuriosity = 0;
-				}
-				rememberMainStage(chosen);
-
 				signal.throwIfAborted();
 
 				// Queue a sentence from existing context before the first await of
@@ -358,8 +337,9 @@ export function createDriveEngine(input: {
 				// 3. Dispatch to the chosen specialized phase.
 				switch (chosen) {
 					case "curiosity": {
-						consecutiveCuriosity++;
 						const curRes = await runCuriosityPhase({
+							independent,
+							targetInterest,
 							store: input.store,
 							luna: input.luna,
 							config: input.config,
@@ -372,12 +352,11 @@ export function createDriveEngine(input: {
 						});
 						rounds++;
 						rememberAction(
-							`[curiosity] +${curRes.spawned} / upd ${curRes.updated} / pursue +${curRes.pursued} / dismiss +${curRes.dismissed}`,
+							`[curiosity] ${decision.goal.slice(0, 48)} → ${curRes.interpretation.slice(0, 64)}`,
 						);
 						break;
 					}
 					case "knowledge": {
-						consecutiveKnowledge++;
 						let evidence: readonly GatheredEvidence[] =
 							research?.evidence ?? [];
 						const checkpoint = () => {
@@ -402,6 +381,7 @@ export function createDriveEngine(input: {
 						};
 						signal.addEventListener("abort", checkpoint, { once: true });
 						const knowRes = await runKnowledgePhase({
+							independent,
 							store: input.store,
 							canShare: mayDraft,
 							sandbox: input.sandbox,
@@ -630,11 +610,17 @@ export function createDriveEngine(input: {
 					}
 				}
 
+				signal.throwIfAborted();
+				recentWork.push(chosen === decision.nextAction ? key : null);
+				if (recentWork.length > 5) recentWork.shift();
 				materials.consume(newMaterials.flatMap((item) => item.refs));
 				input.emit({
 					type: "drive_done",
 					at: now(),
 					rested,
+					requested,
+					executed: chosen,
+					independent,
 					aborted: false,
 					rounds,
 				});
@@ -643,8 +629,10 @@ export function createDriveEngine(input: {
 					aborted: false,
 					rounds,
 					thought: finalThought,
+					independent,
 					nextThinkInSec: decision.nextThinkInSec,
-					waitForInput: rested && decision.waitForInput && !stillHasApprovedDev,
+					waitForInput:
+						rested && !!decision.waitForInput && !stillHasApprovedDev,
 				};
 			} catch (error) {
 				if (

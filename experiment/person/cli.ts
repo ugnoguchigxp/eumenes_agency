@@ -9,9 +9,9 @@
 import { createInterface, emitKeypressEvents } from "node:readline";
 import { resolve } from "node:path";
 import { Writable } from "node:stream";
-import { codexWebNoteWriter } from "../../runtime/agenda/web-research.ts";
+import type { NoteWriter } from "../../runtime/agenda/web-research.ts";
 import { printAbove } from "../../standalone/chat-loop.ts";
-import { createPersonClient } from "./client.ts";
+import { createPersonClient, preconnectPerson } from "./client.ts";
 import { createPersonRuntime } from "./runtime.ts";
 import { createSandbox } from "./sandbox.ts";
 import { createPersonStore, resetPersonData } from "./store.ts";
@@ -287,6 +287,8 @@ async function main() {
 		return;
 	}
 
+	if (process.stdin.isTTY && opts.autonomousOnlyMin === null)
+		preconnectPerson(opts.config.model);
 	if (opts.fresh) {
 		const archive = resetPersonData(opts.config.dataDir);
 		if (archive) console.log("Person の前回データを退避しました " + archive);
@@ -319,7 +321,13 @@ async function main() {
 		maxUsd: opts.config.maxUsd,
 		today,
 	});
-	const { writer: webResearch } = codexWebNoteWriter({ today });
+	let writer: NoteWriter | undefined;
+	const webResearch: NoteWriter = async (...args) => {
+		writer ??= (await import("./public-research.ts")).createPersonWebWriter({
+			today,
+		});
+		return writer(...args);
+	};
 
 	let writeLine = (line: string) => {
 		process.stdout.write(`${line}\n`);
@@ -329,6 +337,7 @@ async function main() {
 	const pendingLines: string[] = [];
 	store.onWithdrawal(() => {
 		pendingLines.length = 0;
+		output?.discard();
 	});
 	const runtime = createPersonRuntime({
 		store,
@@ -457,7 +466,7 @@ async function main() {
 					[
 						`running=${st.running} paused=${st.paused} busy=${st.foregroundBusy} unanswered=${st.unansweredProactive} knowledgeUnknowns=${activeKnowledgeUnknowns}`,
 						`quietUntil=${st.quietUntil ? localTime(st.quietUntil) : "none"} nextThink=${st.drive.nextThinkAt ? localTime(st.drive.nextThinkAt) : "-"}`,
-						`usage: calls=${st.usage.calls} settled=$${st.usage.usd.toFixed(4)} reserved=$${st.usage.reservedUsd.toFixed(4)}`,
+						`usage: calls=${st.usage.calls} input=${st.usage.inputTokens} cache_read=${st.usage.cacheReadTokens} cache_write=${st.usage.cacheWriteTokens} settled=$${st.usage.usd.toFixed(4)} reserved=$${st.usage.reservedUsd.toFixed(4)}`,
 						`drive: running=${st.drive.running} stage=${st.drive.lastStage ?? "-"} userFocus=${clean(st.drive.lastUserFocus ?? "-")} lastError=${st.drive.lastError ?? "-"}`,
 					].join("\n"),
 				);
@@ -482,7 +491,7 @@ async function main() {
 					writeLine("usage: /seed <topic>");
 					return false;
 				}
-				const res = store.seedInterest(arg, "ユーザーが /seed で追加");
+				const res = runtime.seedInterest(arg);
 				writeLine(
 					res.created
 						? `種を植えました: ${res.node.id} ${clean(res.node.topic)}`

@@ -1,5 +1,6 @@
 import type { LunaClient } from "../luna.ts";
 import type { PersonStore } from "../store.ts";
+import { conversationalFollowup } from "../turn.ts";
 import {
 	askDraftOutputSchema,
 	type DriveEvent,
@@ -67,6 +68,9 @@ export async function runAskPhase(input: {
 			instructions: [
 				"あなたは自律エージェントの [ask]（ユーザーへの問いかけ・提案の事前作成）フェーズです。",
 				"今すぐ直接話しかけるのではなく、上層の執事（Executive）が適切な間合いで届ける候補（draft）を事前に用意します。",
+				...(!input.finding && chat.at(-1)?.role === "assistant"
+					? [conversationalFollowup + "残らなければ雑談の案は不要。"]
+					: []),
 				"- drafts の kind:",
 				"  - question: 「今日は何を話したいですか？」「何かありますか？」のような漠然とした受け身の問いや、退屈なA/B二択は避け、openUserUnknowns や会話・興味に沿った具体的で答えやすい1つの質問にする",
 				"  - proposal: ユーザーのために先に作っておいた具体的なリクエスト案・次にやってよいかの提案",

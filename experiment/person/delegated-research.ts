@@ -8,7 +8,14 @@ import type { PersonStore } from "./store.ts";
 import type { AskDraft, Finding, Research } from "./types.ts";
 import { isBlockedHost } from "./web.ts";
 
-function sourceUrls(markdown: string) {
+export function publicSourceUrl(raw: string) {
+	if (!/^https?:\/\/\S+$/u.test(raw)) return;
+	const url = URL.parse(raw);
+	if (url && !url.username && !url.password && !isBlockedHost(url.hostname))
+		return url.href;
+}
+
+export function sourceUrls(markdown: string) {
 	const sections = markdown.split(/^#{1,6}[ \t]+(.+)$/mu);
 	const heading = sections.findIndex(
 		(text, index) => index % 2 === 1 && text.trim() === "出典",
@@ -19,9 +26,8 @@ function sourceUrls(markdown: string) {
 		const match = /^\s*[-*]\s+\[[^\]]+\]\(<?(https?:\/\/\S+?)>?\)\s*$/u.exec(
 			line,
 		);
-		const url = match && URL.parse(match[1]!);
-		if (url && !url.username && !url.password && !isBlockedHost(url.hostname))
-			refs.add(url.href);
+		const href = match && publicSourceUrl(match[1]!);
+		if (href) refs.add(href);
 	}
 	return [...refs].slice(0, 8);
 }

@@ -27,6 +27,8 @@ export interface ProviderUsage {
 	outputTokens: number;
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
+	/** Subset of Anthropic writes with a 5m TTL. Unspecified writes retain the 1h rate. */
+	cacheWrite5mTokens?: number;
 	/** Absent on historical rows whose OpenAI cache writes were not recorded. */
 	cacheWriteAccounting?: "reported" | "upper_bound";
 	reasoningTokens: number | null;
@@ -79,16 +81,23 @@ export function openaiUsage(
 
 /** Standard global text pricing, verified 2026-11-05. Unknown models never cost zero. */
 export function usageUsd(u: ProviderUsage): number {
+	const shortWrites = u.cacheWrite5mTokens ?? 0;
 	for (const n of [
 		u.inputTokens,
 		u.outputTokens,
 		u.cacheReadTokens,
 		u.cacheWriteTokens,
+		shortWrites,
 	])
 		if (!Number.isSafeInteger(n) || n < 0)
 			throw new RangeError("invalid provider usage");
 	if (u.cacheReadTokens + u.cacheWriteTokens > u.inputTokens)
 		throw new RangeError("cache tokens exceed input");
+	if (
+		shortWrites > u.cacheWriteTokens ||
+		(shortWrites && u.provider !== "anthropic")
+	)
+		throw new RangeError("invalid 5m cache writes");
 	if (
 		u.reasoningTokens !== null &&
 		(!Number.isSafeInteger(u.reasoningTokens) ||
@@ -107,7 +116,8 @@ export function usageUsd(u: ProviderUsage): number {
 	return (
 		((u.inputTokens - u.cacheReadTokens - u.cacheWriteTokens) * rates.input +
 			u.cacheReadTokens * rates.input * 0.1 +
-			u.cacheWriteTokens * rates.input * rates.write +
+			(u.cacheWriteTokens - shortWrites) * rates.input * rates.write +
+			shortWrites * rates.input * 1.25 +
 			u.outputTokens * rates.output) /
 		1_000_000
 	);

@@ -88,6 +88,13 @@ function setup(root = dir()) {
 		gate: "speak",
 		gatePurpose: undefined as string | undefined,
 		omitSelection: false,
+		review: null as null | {
+			intent?: "other" | "unclear" | "withdraw" | "keep";
+			scope?: "one" | "all";
+			targetQuote: string | null;
+			remaining?: string;
+		},
+		reviews: [] as string[],
 		noteFields: [] as string[],
 		tools: async (_r: ToolTurnRequest) => done(),
 		stage: (_name: string): unknown => {
@@ -103,6 +110,18 @@ function setup(root = dir()) {
 		},
 		async completeStructured(r) {
 			calls.push(r.schemaName);
+			if (r.schemaName === "withdrawal_review" && state.review) {
+				state.reviews.push(r.prompt);
+				return {
+					value: r.schema.parse({
+						intent: state.review.intent ?? "withdraw",
+						scope: state.review.scope ?? "one",
+						targetQuote: state.review.targetQuote,
+						remaining: state.review.remaining ?? null,
+					}),
+					usd: 0,
+				};
+			}
 			if (r.schemaName === "optional_work_relevance")
 				return { value: r.schema.parse({ relevant: true }), usd: 0 };
 			if (r.layer === "memory")
@@ -298,9 +317,14 @@ test("withdrawal by ID protects legacy echoes, Wiki, plan, proposals, generated 
 		{ id: "safe", userTurnId: "another", goal: "料金表" },
 	]);
 	store.enqueueAsk({ ...note, text: value });
-	state.tools = async () => call("forget", { query: mem.id });
+	state.review = { targetQuote: "合言葉" };
+	state.tools = async () =>
+		call("forget", { query: mem.id, requestQuote: "合言葉を忘れて" });
 	const res = await say("合言葉を忘れて");
 	expect(res.reply).not.toContain(value);
+	expect(state.reviews).toHaveLength(1);
+	expect(state.reviews[0]).not.toContain(value);
+	expect(state.reviews[0]).not.toContain(mem.id);
 	expect(inputs).toHaveLength(1);
 	expect(
 		JSON.stringify(events.filter((e) => e.type === "executive_tool")),
@@ -320,16 +344,26 @@ test("withdrawal by ID protects legacy echoes, Wiki, plan, proposals, generated 
 test("chat-only withdrawal resets tool history and continues the other request without replay", async () => {
 	const { store, user, state, inputs, say } = setup();
 	user("記号はXJ-12345");
+	state.review = { targetQuote: "記号", remaining: "2+2は？" };
 	let n = 0;
 	state.tools = async () =>
 		n++ === 0
-			? call("forget", { query: "XJ-12345", remaining: "2+2は？" })
+			? call("forget", {
+					query: "XJ-12345",
+					requestQuote: "記号を忘れて",
+					remaining: "2+2は？",
+				})
 			: done("4");
 	expect((await say("記号を忘れて。2+2は？")).reply).toBe("4");
 	expect(inputs[1]).toContain("2+2");
 	expect(inputs[1]).not.toContain("XJ-12345");
 	expect(JSON.stringify(store.recentChat())).not.toContain("XJ-12345");
-	state.tools = async () => call("forget", { query: "missing-value" });
+	state.review = { targetQuote: "別の記録" };
+	state.tools = async () =>
+		call("forget", {
+			query: "missing-value",
+			requestQuote: "別の記録も忘れて",
+		});
 	expect((await say("別の記録も忘れて")).reply).toContain("特定できません");
 });
 
@@ -850,11 +884,17 @@ test("review: the continuation cannot reintroduce a value removed by ID", async 
 		text: "合言葉は雨の音",
 		refs: [u.id],
 	});
+	state.review = { targetQuote: "合言葉", remaining: "雨の音を説明して" };
 	state.tools = async () =>
 		inputs.length === 1
-			? call("forget", { query: m.id, remaining: "雨の音を説明して" })
+			? call("forget", {
+					query: m.id,
+					requestQuote: "合言葉を忘れて",
+					remaining: "雨の音を説明して",
+				})
 			: done("漏洩");
 	const response = await say("合言葉を忘れて。雨の音を説明して");
+	expect(store.isSuppressed(m.id)).toBeTrue();
 	expect(inputs).toHaveLength(1);
 	expect(response.reply).not.toContain("漏洩");
 });
@@ -1689,4 +1729,245 @@ test("Enter submits before resuming any old candidate, without starting a stale 
 	} finally {
 		await runtime.stop();
 	}
+});
+
+test("a mistaken forget on recall, negation or quotation reanswers the original input without destructive tools", async () => {
+	for (const text of [
+		"合言葉を教えて。",
+		"合言葉を忘れないで。",
+		"『合言葉を忘れて』と言ったっけ？",
+	]) {
+		const { store, state, say, calls, events } = setup();
+		const m = store.addMemory({ origin: "user", text: "合言葉は青いひも" });
+		state.review = { intent: "other", targetQuote: null };
+		let rounds = 0;
+		state.tools = async (req) => {
+			if (!rounds++)
+				return call("forget", {
+					query: m.id,
+					requestQuote: text,
+					fragments: ["青いひも"],
+				});
+			expect(req.input.at(-1)).toEqual({ role: "user", content: text });
+			expect(req.tools.map((t) => t.name)).not.toContain("forget");
+			expect(req.tools.map((t) => t.name)).not.toContain("memory_add");
+			expect(req.instructions).toContain("元の発言に答える");
+			expect(req.instructions).toContain("本人がその内容を尋ねた時だけ");
+			return done("確認しました");
+		};
+		expect((await say(text)).reply).toBe("確認しました");
+		expect(store.recentChat(1)[0]?.withdrawalCompleted).toBeUndefined();
+		expect(store.withdrawalRevision).toBe(0);
+		expect(store.isSuppressed(m.id)).toBeFalse();
+		expect(state.reviews.map((v) => JSON.parse(v))).toEqual([
+			{ message: text, requestQuote: text },
+		]);
+		expect(calls).toEqual(["executive", "withdrawal_review", "executive"]);
+		expect(
+			events.some((e) => e.type === "executive_tool" && e.name === "forget"),
+		).toBeFalse();
+	}
+});
+
+test("a retention-only request needs no second value-bearing model input or echo", async () => {
+	const { store, state, say, calls } = setup();
+	const m = store.addMemory({ origin: "user", text: "記号は青いひも" });
+	state.review = { intent: "keep", targetQuote: null };
+	const text = "記号は忘れないでね";
+	state.tools = async () => call("forget", { query: m.id, requestQuote: text });
+	const { reply } = await say(text);
+	expect(reply).toContain("そのまま");
+	expect(reply).not.toContain("青いひも");
+	expect(store.isSuppressed(m.id)).toBeFalse();
+	expect(store.withdrawalRevision).toBe(0);
+	expect(calls).toEqual(["executive", "withdrawal_review"]);
+});
+
+test("only the requested subject is withdrawn, a later inquiry cannot remove a new memory across restart", async () => {
+	const { root, store, state, say, user } = setup();
+	const u = user("撮影会の合言葉は「青いひも」");
+	const m = store.addMemory({
+		origin: "user",
+		text: "撮影会の合言葉は青いひも",
+		refs: [u.id],
+	});
+	const b = store.addMemory({ origin: "user", text: "読書会の合言葉は赤い靴" });
+	const message = "撮影会の合言葉は撤回するよ。復唱せず忘れて。";
+	state.review = { targetQuote: "撮影会の合言葉", remaining: message };
+	state.tools = async () =>
+		call("forget", { query: m.id, requestQuote: message, remaining: message });
+	const result = await say(message);
+	expect(result.reply).toContain("今後");
+	expect(store.withdrawalRevision).toBe(1);
+	expect(store.recentChat(1)[0]).toMatchObject({
+		withdrawalCompleted: true,
+		refs: [],
+	});
+	expect(store.isSuppressed(b.id)).toBeFalse();
+	expect(store.recentChat().some((m) => m.text === message)).toBeFalse();
+	const next = setup(root);
+	let n = 0;
+	next.state.review = { intent: "other", targetQuote: null };
+	next.state.tools = async (req) => {
+		expect(JSON.stringify(req.input)).not.toContain("青いひも");
+		expect(req.instructions).toContain("撤回した事実");
+		expect(req.instructions).not.toContain("撮影会");
+		expect(req.instructions).not.toContain("青いひも");
+		return n++ === 0
+			? call("forget", { query: b.id, requestQuote: message })
+			: done("今の記録では確認できません。");
+	};
+	const asked = await next.say("さっきの撮影会の合言葉を教えて。");
+	expect(asked.reply).not.toContain("どの記録");
+	expect(next.store.isSuppressed(m.id)).toBeTrue();
+	expect(next.store.isSuppressed(b.id)).toBeFalse();
+	expect(next.store.withdrawalRevision).toBe(0);
+	expect(next.state.reviews[0]).not.toContain(message);
+	const replacement = next.store.addMemory({
+		origin: "user",
+		text: "撮影会の合言葉は白い雲",
+	});
+	expect(next.store.searchMemories("撮影会", 6).map((m) => m.id)).toContain(
+		replacement.id,
+	);
+	expect(next.store.searchMemories("撮影会", 6).map((m) => m.id)).not.toContain(
+		m.id,
+	);
+	next.state.tools = async () => done("はい");
+	await next.say("こんにちは");
+	next.state.tools = async (req) => {
+		expect(req.instructions).not.toContain("撤回した事実");
+		return done("はい");
+	};
+	await next.say("またね");
+});
+
+test("wrong ID, overbroad scope, an invented quote and an unavailable or uncertain decision fail before any mutation", async () => {
+	for (const mode of [
+		"id",
+		"broad",
+		"ambiguous",
+		"invented",
+		"missing",
+		"wrong subject",
+		"unclear",
+		"failure",
+		"duplicate",
+	]) {
+		const { store, state, say, calls } = setup();
+		const a = store.addMemory({
+			origin: "user",
+			text: "撮影会の合言葉は青いひも",
+		});
+		const b = store.addMemory({
+			origin: "user",
+			text: "読書会の合言葉は赤い靴",
+		});
+		const requestQuote =
+			mode === "ambiguous" ? "合言葉を忘れて" : "撮影会の合言葉を忘れて";
+		state.review =
+			mode === "failure"
+				? null
+				: {
+						intent: mode === "unclear" ? "unclear" : "withdraw",
+						targetQuote:
+							mode === "ambiguous"
+								? "合言葉"
+								: mode === "wrong subject"
+									? "読書会"
+									: "撮影会の合言葉",
+					};
+		state.tools = async () => {
+			const first = call("forget", {
+				query: mode === "broad" ? "合言葉" : mode === "id" ? b.id : a.id,
+				requestQuote:
+					mode === "invented"
+						? "撮影会の合言葉は不要"
+						: mode === "missing"
+							? undefined
+							: requestQuote,
+			});
+			return mode === "duplicate"
+				? { ...first, toolCalls: [...first.toolCalls, ...first.toolCalls] }
+				: first;
+		};
+		const before = store.memoryRevision;
+		expect((await say(requestQuote)).reply).toContain("変更していません");
+		expect(store.withdrawalRevision).toBe(0);
+		expect(store.memoryRevision).toBe(before);
+		expect(store.isSuppressed(a.id)).toBeFalse();
+		expect(store.isSuppressed(b.id)).toBeFalse();
+		expect(calls).toEqual(["executive", "withdrawal_review"]);
+	}
+});
+
+test("explicitly reviewed group withdrawal is scoped to the group and discards a fabricated continuation", async () => {
+	const { store, state, say, inputs } = setup();
+	const a = store.addMemory({
+		origin: "user",
+		text: "以前の撮影会の合言葉は青いひも",
+	});
+	const b = store.addMemory({
+		origin: "user",
+		text: "新しい撮影会の合言葉は赤い靴",
+	});
+	const keep = store.addMemory({
+		origin: "user",
+		text: "読書会の合言葉は白い雲",
+	});
+	const text = "撮影会の合言葉を全部忘れて。";
+	state.review = {
+		scope: "all",
+		targetQuote: "撮影会の合言葉",
+		remaining: "全部忘れて。",
+	};
+	state.tools = async () =>
+		call("forget", {
+			query: "撮影会の合言葉",
+			requestQuote: text,
+			remaining: "全部忘れて。",
+		});
+	await say(text);
+	expect(inputs).toHaveLength(1);
+	expect(store.isSuppressed(a.id)).toBeTrue();
+	expect(store.isSuppressed(b.id)).toBeTrue();
+	expect(store.isSuppressed(keep.id)).toBeFalse();
+});
+
+test("a second erroneous forget is never retried or executed after an inquiry verdict", async () => {
+	const { store, state, say, calls } = setup();
+	const m = store.addMemory({ origin: "user", text: "合言葉は青いひも" });
+	state.review = { intent: "other", targetQuote: null };
+	state.tools = async () =>
+		call("forget", { query: m.id, requestQuote: "合言葉は？" });
+	await say("合言葉は？");
+	expect(store.isSuppressed(m.id)).toBeFalse();
+	expect(calls).toEqual(["executive", "withdrawal_review", "executive"]);
+});
+
+test("a withdrawal receipt cannot cite an earlier Wiki read or replay an unconfirmed continuation", async () => {
+	const { root, store, state, say, inputs, calls } = setup();
+	const m = store.addMemory({ origin: "user", text: "記号は「QX-27461」" });
+	store.writeWiki({ id: "old", title: "メモ", body: "QX-27461", refs: [m.id] });
+	state.review = { targetQuote: "記号", remaining: "2+2は？" };
+	state.tools = async () =>
+		inputs.length === 1
+			? call("wiki_read", { id: "old" })
+			: call("forget", {
+					query: m.id,
+					requestQuote: "記号を忘れて",
+					remaining: "その記録を表示して。",
+				});
+	await say("記号を忘れて。その記録を表示して。2+2は？");
+	expect(calls).toEqual(["executive", "executive", "withdrawal_review"]);
+	expect(store.isSuppressed(m.id)).toBeTrue();
+	const cold = setup(root).store;
+	expect(cold.readWiki("old")).toBeNull();
+	expect(cold.recentChat()).toEqual([
+		expect.objectContaining({
+			role: "assistant",
+			withdrawalCompleted: true,
+			refs: [],
+		}),
+	]);
 });

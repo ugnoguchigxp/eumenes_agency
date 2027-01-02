@@ -57,6 +57,14 @@ export class StructuredOutputError extends Error {
 export type ToolContinuationItem = ResponseInputItem;
 
 export interface ToolTurnRequest {
+	/** Stable prefixes of tools, system instructions and input items, respectively. */
+	readonly cachePrefix?: {
+		readonly tools: number;
+		readonly instructions: string;
+		readonly history: number;
+		/** A reference section in lieu of chat history for a tool round. */
+		readonly firstUser?: string;
+	};
 	readonly layer: DriveStage | "executive";
 	readonly effort: ReasoningEffort;
 	readonly instructions: string;
@@ -77,6 +85,9 @@ export interface ToolTurnResult {
 }
 
 export interface StructuredRequest<T> {
+	readonly cacheInstructionsPrefix?: string;
+	/** A complete boundary between fields of this request's JSON object. */
+	readonly cachePromptPrefix?: string;
 	readonly layer: DriveStage | "executive" | "gate";
 	readonly effort: ReasoningEffort;
 	readonly instructions: string;

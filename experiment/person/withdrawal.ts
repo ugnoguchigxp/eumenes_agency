@@ -2,6 +2,101 @@
 // permanent banned word: the user can supply new information later.
 import type { ChatTurn, MemoryEntry, WikiNote } from "./types.ts";
 
+export interface WithdrawalApproval {
+	readonly requestQuote: string;
+	readonly targetQuote: string;
+	readonly scope: "one" | "all";
+	readonly remaining?: string;
+}
+
+const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
+
+// Verify the independently extracted subject against the actual selection
+// before invalidating anything. Do not use the withdrawal request as evidence
+// that the target exists. Copies of a fact in replies and Wiki are not roots.
+export function withinScope(
+	approval: WithdrawalApproval,
+	user: ChatTurn,
+	rows: readonly MemoryEntry[],
+	chat: readonly ChatTurn[],
+	selected: ReadonlySet<string>,
+	query: string,
+) {
+	const { requestQuote, targetQuote, scope } = approval;
+	if (
+		user.role !== "user" ||
+		!user.text.includes(requestQuote) ||
+		!targetQuote.trim() ||
+		!requestQuote.includes(targetQuote)
+	)
+		return false;
+	const target = normalize(targetQuote);
+	const matches = (value: string) => normalize(value).includes(target);
+	const live = rows.filter((m) => !m.forgotten && !m.wiki && !m.supersededBy);
+	const affected = live.filter((m) => selected.has(m.id));
+	const subjects = live.filter(
+		(m) =>
+			normalize(m.id) === target || matches(m.text) || m.tags.some(matches),
+	);
+	if (affected.length || subjects.length) {
+		if (
+			subjects.length !== affected.length ||
+			!subjects.length ||
+			(scope === "one" && subjects.length !== 1) ||
+			subjects.some((m) => !selected.has(m.id))
+		)
+			return false;
+	}
+	const sources = chat.filter((m) => m.id !== user.id && m.role === "user");
+	const key = normalize(query);
+	const byId = affected.some((m) => normalize(m.id) === key);
+	const hits = sources.filter(
+		(m) => normalize(m.id) === key || normalize(m.text).includes(key),
+	);
+	if (
+		!byId &&
+		hits.some(
+			(m) =>
+				!matches(m.text) &&
+				normalize(m.id) !== target &&
+				!affected.some((row) => row.refs.includes(m.id)),
+		)
+	)
+		return false;
+	if (affected.length) return true;
+	// A chat-only fact has no memory ID yet. Require the selected original
+	// message itself to identify the target, not an assistant's guess.
+	return (
+		hits.length > 0 &&
+		(scope === "all" || hits.length === 1) &&
+		hits.every((m) => selected.has(m.id))
+	);
+}
+
+export function separateRequest(text: string, approval: WithdrawalApproval) {
+	const { requestQuote, remaining } = approval;
+	if (
+		!remaining ||
+		remaining.includes(requestQuote) ||
+		requestQuote.includes(remaining)
+	)
+		return;
+	const start = text.indexOf(remaining);
+	const request = text.indexOf(requestQuote);
+	if (
+		start < 0 ||
+		request < 0 ||
+		text.lastIndexOf(remaining) !== start ||
+		text.lastIndexOf(requestQuote) !== request
+	)
+		return;
+	if (
+		start + remaining.length <= request ||
+		request + requestQuote.length <= start
+	)
+		return remaining;
+}
+
 export function withdrawal(
 	query: string,
 	rows: readonly MemoryEntry[],
@@ -10,7 +105,6 @@ export function withdrawal(
 	turnId?: string,
 	fragments: readonly string[] = [],
 ) {
-	const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
 	const key = normalize(query.trim());
 	const exact =
 		rows.find((m) => !m.forgotten && normalize(m.id) === key) ??

@@ -28,13 +28,30 @@ const tools: Record<string, string> = {
 export function createTurnOutput(out: {
 	write(text: string): unknown;
 	readonly isTTY?: boolean;
+	readonly columns?: number;
+	readonly rows?: number;
 }) {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let section: "summary" | "reply" | undefined;
 	let shown = "";
 	let space = "";
 	let busy = false;
+	let previewText = "";
+	let previewRows = 0;
+	// The prompt and other output are suspended for this turn. Erase only
+	// the transient lines below the last committed line, including on errors.
+	const erasePreview = () => {
+		if (!previewRows) return "";
+		const up = previewRows > 1 ? `\x1b[${previewRows - 1}A` : "";
+		previewRows = 0;
+		return "\r" + up + "\x1b[J";
+	};
+	const discard = () => {
+		previewText = "";
+		if (previewRows) out.write(erasePreview());
+	};
 	const endLine = () => {
+		discard();
 		if (timer) {
 			clearInterval(timer);
 			timer = undefined;
@@ -43,6 +60,34 @@ export function createTurnOutput(out: {
 		if (section) out.write("\n");
 		section = undefined;
 		space = "";
+	};
+	const preview = (value: string) => {
+		// Redirected output cannot undo a provisional answer. Keep the live
+		// area small enough to avoid pushing it into terminal scrollback.
+		if (!out.isTTY) return;
+		const width = (out.columns ?? 80) - 1;
+		const height = Math.min(6, (out.rows ?? 24) - 1);
+		if (width < 16 || height < 1) return;
+		const text = clean(value).replaceAll("\t", "  ");
+		if (!previewRows) {
+			if (!text.trim()) return;
+			endLine();
+		}
+		const lines = Bun.wrapAnsi(previewText + text, width - 10, {
+			hard: true,
+			wordWrap: false,
+			trim: false,
+		}).split("\n");
+		const next = lines.slice(-height).join("\n");
+		// Append ordinary deltas. Redraw only when the visible window scrolls
+		// or a width change reflows a line.
+		const append =
+			previewRows && lines.length <= height && next.startsWith(previewText);
+		const prefix = append ? "" : erasePreview() + dim("[生成中] ");
+		const chunk = append ? next.slice(previewText.length) : next;
+		previewText = next;
+		previewRows = Math.min(height, lines.length);
+		out.write(prefix + chunk.replaceAll("\n", "\r\n          "));
 	};
 	const waiting = (label: string) => {
 		endLine();
@@ -86,9 +131,16 @@ export function createTurnOutput(out: {
 			shown = "";
 			waiting("考えています");
 		},
+		discard,
 		progress(event: TurnProgress) {
 			if (!busy) return;
 			switch (event.kind) {
+				case "preview":
+					preview(event.delta);
+					break;
+				case "discard":
+					if (previewRows) waiting("処理中");
+					break;
 				case "thinking":
 					if (!timer && out.isTTY) waiting("考えています");
 					break;

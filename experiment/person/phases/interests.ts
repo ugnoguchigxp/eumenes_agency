@@ -1,5 +1,27 @@
 import type { InterestNode } from "../types.ts";
 
+// Recency alone lets a run of conversations displace every personal project.
+// Keep one example of each available starting point, then fill by recency.
+export function driveInterests(nodes: readonly InterestNode[], limit: number) {
+	const recent = [...nodes].reverse().sort((a, b) => b.updatedAt - a.updatedAt);
+	const live = recent.filter(
+		(i) => i.status === "active" || i.status === "seed",
+	);
+	const chosen = new Set<InterestNode>();
+	for (const item of [
+		live.find((i) => i.axis === "self"),
+		live.find((i) => i.status === "seed"),
+		recent.find((i) => i.axis === "self" && i.status === "dormant"),
+		live.find((i) => i.axis === "bridge"),
+		live.find((i) => i.axis === "user"),
+		...live,
+	]) {
+		if (chosen.size >= limit) break;
+		if (item) chosen.add(item);
+	}
+	return [...chosen];
+}
+
 // Keep the ordinary list intact. Bound extra history across the whole prompt.
 export function interestContext(
 	nodes: readonly InterestNode[],
