@@ -162,6 +162,17 @@ test("the model chooses a delay from completion for every action, bounded by fut
 		nextThinkAt: 10500,
 	});
 	expect(scheduleThink(10000, 9000, 0, null, []).nextThinkAt).toBe(18000);
+	expect(scheduleThink(10000, 9000, 1, null, [], true)).toEqual({
+		source: "input",
+		nextThinkAt: null,
+	});
+	expect(scheduleThink(10000, 9000, 1, null, [task], true)).toEqual({
+		source: "research",
+		nextThinkAt: 45000,
+	});
+	expect(
+		scheduleThink(10000, 9000, 1, null, [{ ...task, waitUntil: 0 }], true),
+	).toEqual({ source: "think", nextThinkAt: 11000 });
 });
 
 test("a long rest uses one Think, allows independent speech, and wakes on input", async () => {

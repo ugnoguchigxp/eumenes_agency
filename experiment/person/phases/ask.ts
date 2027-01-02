@@ -23,7 +23,9 @@ export async function runAskPhase(input: {
 	readonly luna: LunaClient;
 	readonly config: PersonConfig;
 	readonly goal: string;
+	readonly notBefore?: number;
 	readonly finding?: Finding;
+	readonly mayDraft?: () => boolean;
 	readonly userFocus: string;
 	readonly targetInterest: InterestNode | null;
 	readonly emit: (event: DriveEvent) => void;
@@ -45,7 +47,12 @@ export async function runAskPhase(input: {
 	const waiting = input.store.openQuestion() !== null;
 	const existingAsks = input.store
 		.listAsks()
-		.filter((a) => !a.report && a.decisionReason !== "source_withdrawn")
+		.filter(
+			(a) =>
+				!a.report &&
+				a.decisionReason !== "source_withdrawn" &&
+				(a.status !== "draft" || a.userTurnId === input.store.latestUserId()),
+		)
 		.slice(-12);
 	const droppedRecentAsks = existingAsks
 		.filter((a) => a.status === "dropped" && a.decisionReason)
@@ -69,7 +76,7 @@ export async function runAskPhase(input: {
 							"返事待ちの質問があります。質問や許可依頼は増やさず、共有だけを用意できます。",
 						]
 					: []),
-				"- 裏の思考はユーザーより速く進みがちなので、必ず直近の会話の言葉・関心へ橋渡しする1論点だけに絞り、未導入の専門略語は一言で噛み砕く。",
+				"- 相手の番なら待つ。前置きを除いても相手の用事に役立つか、一緒に楽しめる話だけを選ぶ。自分用の研究や別件の作業依頼に無理に接点を足さず、見送るなら drafts は空、devProposal は null。",
 				"- まだ接続されていない外部ツールやリポジトリを、すでに実行・連携できる前提で今すぐ始めるよう誘わない。将来の構想・設計案として話すか、今使える範囲（調査・設計・サンドボックス試作）にとどめる。",
 				"- 根拠となった記憶・会話の id は refs に入れる。以前の調査で分かっていることは聞き直さない。1ターンにつき発言候補は原則1件に絞る。",
 				"- userMemories / selfMemories で「関心がない」と明言された話題は絶対に出しません。",
@@ -150,10 +157,17 @@ export async function runAskPhase(input: {
 	);
 
 	input.signal.throwIfAborted();
+	if (input.mayDraft && !input.mayDraft())
+		return {
+			createdAsks: 0,
+			proposedDev: false,
+			reason: "conversation_changed",
+		};
 	let createdAsks = 0;
 	for (const d of res.value.drafts) {
 		if (waiting && d.kind !== "share") continue;
 		const out = input.store.enqueueAsk({
+			...(input.notBefore ? { notBefore: input.notBefore } : {}),
 			kind: d.kind,
 			topic: d.topic,
 			text: d.text,
@@ -170,12 +184,16 @@ export async function runAskPhase(input: {
 			createdAsks++;
 			input.emit({
 				type: "ask_created",
+				...(input.notBefore !== undefined
+					? { notBefore: input.notBefore }
+					: {}),
 				at: t,
 				id: out.ask.id,
 				kind: out.ask.kind,
 				topic: out.ask.topic,
 				text: out.ask.text,
 			});
+			break;
 		}
 	}
 
@@ -200,6 +218,7 @@ export async function runAskPhase(input: {
 				goal: propRes.proposal.goal,
 			});
 			const askRes = input.store.enqueueAsk({
+				...(input.notBefore ? { notBefore: input.notBefore } : {}),
 				kind: "proposal",
 				topic: `開発許可: ${propRes.proposal.title}`,
 				text: `${propRes.proposal.title} — ${propRes.proposal.goal}`,
@@ -215,6 +234,9 @@ export async function runAskPhase(input: {
 				createdAsks++;
 				input.emit({
 					type: "ask_created",
+					...(input.notBefore !== undefined
+						? { notBefore: input.notBefore }
+						: {}),
 					at: t,
 					id: askRes.ask.id,
 					kind: askRes.ask.kind,

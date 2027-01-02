@@ -9,7 +9,11 @@ import type {
 import type { ReasoningEffort } from "openai/resources/shared";
 import type { z } from "zod";
 import { apiKeyFromEnvironment } from "../../standalone/api-keys.ts";
-import { openaiUsage, usageUsd } from "../../standalone/usage.ts";
+import {
+	maximumCallUsd,
+	openaiUsage,
+	usageUsd,
+} from "../../standalone/usage.ts";
 import { streamResponse, type ProgressSink } from "./stream.ts";
 import type { PersonStore } from "./store.ts";
 import type {
@@ -27,11 +31,26 @@ export class BudgetExceededError extends Error {
 	readonly limitUsd: number;
 	constructor(spentUsd: number, limitUsd: number) {
 		super(
-			`budget_exceeded: $${spentUsd.toFixed(4)} >= $${limitUsd.toFixed(2)}`,
+			`budget_insufficient (使用・未精算 / 上限): $${spentUsd.toFixed(4)} / $${limitUsd.toFixed(2)}`,
 		);
 		this.name = "BudgetExceededError";
 		this.spentUsd = spentUsd;
 		this.limitUsd = limitUsd;
+	}
+}
+
+export class StructuredOutputError extends Error {
+	constructor(
+		readonly schemaName: string,
+		readonly issues: readonly {
+			readonly path: readonly PropertyKey[];
+			readonly code: string;
+		}[],
+	) {
+		super(
+			`structured_output_invalid: ${schemaName} ${issues.map((issue) => issue.path.join(".") + " " + issue.code).join(", ")}`,
+		);
+		this.name = "StructuredOutputError";
 	}
 }
 
@@ -126,32 +145,18 @@ function stripOpaqueReasoning(
 	return items;
 }
 
+// Internal allowance per search tool call, in addition to model tokens.
+const searchAllowance = 0.01;
+const maxSearchCalls = 3;
+
 function computeUsd(r: Response): {
 	readonly usd: number;
 	readonly row: Omit<UsageRow, "at" | "layer">;
 } {
-	if (!r.usage) {
-		return {
-			usd: 0,
-			row: {
-				model: r.model,
-				inputTokens: 0,
-				outputTokens: 0,
-				cacheReadTokens: 0,
-				cacheWriteTokens: 0,
-				reasoningTokens: null,
-				usd: 0,
-				requestId: r.id,
-			},
-		};
-	}
+	if (!r.usage) throw Error("missing_usage: 予約額は未精算です");
 	const u = openaiUsage(r.model, r.usage, r.id);
-	let usd = 0;
-	try {
-		usd = usageUsd(u);
-	} catch {
-		usd = 0;
-	}
+	const searches = r.output.filter((i) => i.type === "web_search_call").length;
+	const usd = usageUsd(u) + searches * searchAllowance;
 	return {
 		usd,
 		row: {
@@ -181,7 +186,7 @@ export function createLunaClient(input: {
 	readonly client?: OpenAI;
 	readonly summaryEnabled?: boolean;
 }): LunaClient {
-	const apiKey = apiKeyFromEnvironment("openai");
+	const apiKey = input.client ? undefined : apiKeyFromEnvironment("openai");
 	if (!input.client && !apiKey) {
 		throw new Error(
 			"OPEN_AI_API_KEY (or OPENAI_API_KEY) is not set in the environment.",
@@ -191,27 +196,35 @@ export function createLunaClient(input: {
 		input.client ??
 		new OpenAI({
 			apiKey,
-			maxRetries: 1,
+			maxRetries: 0,
 			timeout: 90_000,
 		});
 
-	const assertBudget = () => {
-		if (input.maxUsd <= 0) return;
-		const spent = input.store.spentUsd();
-		if (spent >= input.maxUsd) {
-			throw new BudgetExceededError(spent, input.maxUsd);
-		}
+	if (!Number.isFinite(input.maxUsd) || input.maxUsd < 0)
+		throw Error("invalid budget");
+	const reserve = (tokens: number, signal: AbortSignal, searches = 0) => {
+		signal.throwIfAborted();
+		const ceiling =
+			maximumCallUsd("openai", input.model, tokens) +
+			searches * searchAllowance;
+		const reservation = input.store.reserveUsage(ceiling, input.maxUsd);
+		if (typeof reservation === "number")
+			throw new BudgetExceededError(reservation, input.maxUsd);
+		return reservation;
 	};
-
-	const record = (layer: UsageLayer, r: Response): number => {
+	const record = (
+		layer: UsageLayer,
+		r: Response,
+		reservation: string,
+	): number => {
+		if (r.model !== input.model) throw Error("usage_model_mismatch");
 		const { usd, row } = computeUsd(r);
-		input.store.appendUsage({ at: Date.now(), layer, ...row });
+		input.store.appendUsage({ at: Date.now(), layer, ...row }, reservation);
 		return usd;
 	};
 
 	return {
 		async completeTools(req, signal) {
-			assertBudget();
 			const maxOutput = Math.min(
 				16_000,
 				(req.maxOutputTokens ?? 1_500) + headroomFor(req.effort),
@@ -243,6 +256,7 @@ export function createLunaClient(input: {
 				})),
 			};
 			const stream = req.layer === "executive" ? req.onProgress : undefined;
+			const reservation = reserve(maxOutput, signal);
 			const response = stream
 				? await streamResponse(
 						client,
@@ -253,7 +267,7 @@ export function createLunaClient(input: {
 						req.holdReport ? "report" : req.replySchema ? "followup" : "plain",
 					)
 				: await client.responses.create(params, { signal });
-			const usd = record(req.layer, response);
+			const usd = record(req.layer, response, reservation);
 			signal.throwIfAborted();
 			if (
 				stream &&
@@ -282,11 +296,12 @@ export function createLunaClient(input: {
 			req: StructuredRequest<T>,
 			signal: AbortSignal,
 		) {
-			assertBudget();
 			const maxOutput = Math.min(
 				16_000,
 				(req.maxOutputTokens ?? 900) + headroomFor(req.effort),
 			);
+			const format = zodTextFormat(req.schema, req.schemaName);
+			const reservation = reserve(maxOutput, signal);
 			const response = await client.responses.create(
 				{
 					model: input.model,
@@ -296,22 +311,22 @@ export function createLunaClient(input: {
 					service_tier: "default",
 					reasoning: { effort: req.effort },
 					max_output_tokens: maxOutput,
-					text: { format: zodTextFormat(req.schema, req.schemaName) },
+					text: { format },
 				},
 				{ signal },
 			);
-			const usd = record(req.layer, response);
+			const usd = record(req.layer, response, reservation);
 			signal.throwIfAborted();
 			const text = outputTextOf(response);
 			const parsed = req.schema.safeParse(JSON.parse(text));
-			if (!parsed.success) {
-				throw new Error(`structured_output_invalid: ${req.schemaName}`);
-			}
+			if (!parsed.success)
+				throw new StructuredOutputError(req.schemaName, parsed.error.issues);
 			return { value: parsed.data, usd };
 		},
 
 		async webSearch(query, signal) {
-			assertBudget();
+			const maxOutput = 2500 + headroomFor("low");
+			const reservation = reserve(maxOutput, signal, maxSearchCalls);
 			const response = await client.responses.create(
 				{
 					model: input.model,
@@ -324,13 +339,13 @@ export function createLunaClient(input: {
 					store: false,
 					service_tier: "default",
 					reasoning: { effort: "low" },
-					max_output_tokens: 2_500 + headroomFor("low"),
+					max_output_tokens: maxOutput,
 					tools: [{ type: "web_search" }],
-					max_tool_calls: 3,
+					max_tool_calls: maxSearchCalls,
 				},
 				{ signal },
 			);
-			record("search", response);
+			record("search", response, reservation);
 			signal.throwIfAborted();
 			return {
 				summary: outputTextOf(response).slice(0, 6_000),

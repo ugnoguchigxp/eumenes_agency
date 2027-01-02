@@ -1,8 +1,10 @@
+import type { NoteWriter } from "../../runtime/agenda/web-research.ts";
 import type { ProgressSink } from "./stream.ts";
 import { scopeOf } from "./approval.ts";
-import { isFindingShare } from "./turn.ts";
-import { deliver } from "./delivery.ts";
+import { isFindingShare, readingIntervalMs, turnAllows } from "./turn.ts";
+import { deliver, currentFinding } from "./delivery.ts";
 import { createDriveEngine, type DriveEngine } from "./drive.ts";
+import { createDelegatedResearch } from "./delegated-research.ts";
 import { createExecutiveEngine, type ExecutiveEngine } from "./executive.ts";
 import { BudgetExceededError, type LunaClient } from "./luna.ts";
 import type { Sandbox } from "./sandbox.ts";
@@ -11,6 +13,7 @@ import type {
 	DevProposal,
 	DriveEvent,
 	DriveStage,
+	DriveTrigger,
 	DriveStatus,
 	PersonConfig,
 	Research,
@@ -40,7 +43,15 @@ export function scheduleThink(
 	seconds: number | undefined,
 	fixedMs: number | null,
 	tasks: readonly Research[],
+	waitForInput = false,
 ) {
+	const scheduled = tasks.filter(
+		(task) => task.userTurnId && !task.web && !task.files?.length,
+	);
+	const wait =
+		waitForInput &&
+		fixedMs === null &&
+		!scheduled.some((task) => (task.waitUntil ?? 0) <= now);
 	const delay =
 		fixedMs ??
 		(seconds !== undefined &&
@@ -49,15 +60,17 @@ export function scheduleThink(
 		seconds <= 86400
 			? seconds * 1000
 			: 8000);
-	let nextThinkAt = now + delay;
-	let source: "research" | "think" | "fixed" =
-		fixedMs === null ? "think" : "fixed";
-	for (const task of tasks) {
+	let nextThinkAt: number | null = wait ? null : now + delay;
+	let source: "input" | "research" | "think" | "fixed" = wait
+		? "input"
+		: fixedMs === null
+			? "think"
+			: "fixed";
+	for (const task of scheduled) {
 		if (
-			task.userTurnId &&
 			task.waitUntil !== undefined &&
 			task.waitUntil > started &&
-			task.waitUntil < nextThinkAt
+			(nextThinkAt === null || task.waitUntil < nextThinkAt)
 		) {
 			nextThinkAt = Math.max(now, task.waitUntil);
 			source = "research";
@@ -88,7 +101,7 @@ export interface PersonRuntime {
 		readonly foregroundBusy: boolean;
 		readonly unansweredProactive: number;
 		readonly drive: DriveStatus;
-		readonly usage: { readonly calls: number; readonly usd: number };
+		readonly usage: ReturnType<PersonStore["usageSummary"]>;
 	};
 }
 
@@ -100,6 +113,7 @@ export function createPersonRuntime(input: {
 	readonly emit: (event: DriveEvent) => void;
 	readonly onProgress?: ProgressSink;
 	readonly fetcher?: FetchLike;
+	readonly webResearch?: NoteWriter;
 	readonly now?: () => number;
 }): PersonRuntime {
 	const now = input.now ?? (() => Date.now());
@@ -110,8 +124,9 @@ export function createPersonRuntime(input: {
 
 	let running = false;
 	let paused = false;
-	let quietUntil: number | null = null;
-	let untilReturn = false;
+	const quiet = { ...input.store.conversation().quiet };
+	const effectiveQuiet = () =>
+		Math.max(0, ...Object.values(quiet).filter((v) => v > now())) || null;
 	let speechEpoch = 0;
 	let userTyping = false;
 	let foregroundBusy = false;
@@ -128,7 +143,7 @@ export function createPersonRuntime(input: {
 	let unansweredProactive = 0;
 	for (const m of history) {
 		if (m.role === "user") unansweredProactive = 0;
-		if (m.role === "proactive") unansweredProactive++;
+		if (m.role === "proactive" && !m.report) unansweredProactive++;
 	}
 	let lastFeedPollAt = 0;
 	let driveRunning = false;
@@ -137,6 +152,7 @@ export function createPersonRuntime(input: {
 	let lastStage: DriveStage | null = null;
 	let lastStepAt: number | null = null;
 	let nextThinkAt: number | null = null;
+	let waitingForInput = false;
 	let wakeGeneration = 0;
 	let lastThought: string | null = null;
 	let lastUserFocus: string | null = null;
@@ -152,8 +168,11 @@ export function createPersonRuntime(input: {
 	let speechLoopPromise: Promise<void> | null = null;
 	let foregroundChain: Promise<unknown> = Promise.resolve();
 
-	const wakeLoop = () => {
+	let trigger: DriveTrigger = "start";
+	const wakeLoop = (reason: DriveTrigger) => {
+		trigger = reason;
 		nextThinkAt = null;
+		waitingForInput = false;
 		wakeGeneration++;
 		const fn = wakeResolve;
 		wakeResolve = null;
@@ -165,6 +184,82 @@ export function createPersonRuntime(input: {
 		wakeSpeechResolve = null;
 		fn?.();
 	};
+	let directReplyUser: string | undefined;
+	const onDriveEvent = (ev: DriveEvent) => {
+		if (ev.type === "drive_start") {
+			lastInterestTopic = ev.topic;
+			ev = { ...ev, trigger };
+		}
+		if (ev.type === "ask_created") {
+			// Lower bound only. Delivery still checks live input, agreements,
+			// unanswered questions and evidence at the time of sending.
+			const earliestAt = Math.max(
+				ev.at,
+				ev.notBefore ?? 0,
+				(lastReplyAt ?? -Infinity) +
+					readingIntervalMs(input.config.speakIntervalSec, lastAgentTextLength),
+			);
+			ev = { ...ev, earliestAt };
+		}
+		if (ev.type === "drive_stage") lastStage = ev.stage;
+		if (ev.type === "drive_thought") {
+			lastThought = ev.text;
+			if (ev.userFocus) lastUserFocus = ev.userFocus;
+		}
+		emit(ev);
+	};
+	const shouldDraftAsk = () => {
+		if (
+			effectiveQuiet() !== null ||
+			unansweredProactive >= input.config.maxUnanswered
+		)
+			return false;
+		const waiting = input.store.openQuestion() !== null;
+		return (
+			input.store
+				.draftAsks()
+				.filter((a) => !a.report && (!waiting || a.kind === "share")).length < 2
+		);
+	};
+	const delegatedResearch =
+		input.webResearch &&
+		createDelegatedResearch({
+			store: input.store,
+			writer: input.webResearch,
+			canStart: () => running && !paused,
+			now,
+			canShare: () => !paused && !foregroundBusy && shouldDraftAsk(),
+			onReady: (draft, checked) => {
+				// The current Think already chose this check. Its own sources
+				// should not immediately schedule another pass over the same note.
+				if (checked) drive.markReviewed(checked);
+				if (draft)
+					onDriveEvent({
+						type: "ask_created",
+						at: draft.createdAt,
+						id: draft.id,
+						kind: draft.kind,
+						topic: draft.topic,
+						text: draft.text,
+						...(draft.notBefore !== undefined
+							? { notBefore: draft.notBefore }
+							: {}),
+					});
+				if (drive.hasNewMaterial()) wakeLoop("research");
+				wakeSpeech();
+			},
+			onError: (error) => {
+				lastError =
+					"Codex の調査結果を保存できませんでした " +
+					(error instanceof Error ? error.name : "Error");
+				emit({
+					type: "drive_error",
+					at: now(),
+					message: lastError,
+					backoffMs: 0,
+				});
+			},
+		});
 
 	const waitSpeechOrTimeout = (
 		ms: number,
@@ -208,11 +303,44 @@ export function createPersonRuntime(input: {
 		});
 	};
 
-	const setQuiet = (minutes: number, away = false) => {
+	const saveQuiet = (
+		reason: "manual" | "timed" | "away" | "returned" | "expired",
+	) => {
 		speechEpoch++;
-		untilReturn = away && minutes > 0;
-		quietUntil = minutes <= 0 ? null : now() + minutes * 60_000;
-		emit({ type: "quiet_changed", at: now(), until: quietUntil });
+		if (
+			effectiveQuiet() === null &&
+			Object.keys(input.store.conversation().quiet ?? {}).length
+		)
+			input.store.expireDrafts("quiet_ended");
+		input.store.setConversation({
+			...input.store.conversation(),
+			quiet: { ...quiet },
+		});
+		emit({ type: "quiet_changed", at: now(), until: effectiveQuiet(), reason });
+		wakeSpeech();
+	};
+	const setQuiet = (minutes: number, away?: boolean) => {
+		const reason = away === undefined ? "manual" : away ? "away" : "timed";
+		if (minutes <= 0) {
+			if (reason === "manual") {
+				delete quiet.manual;
+				delete quiet.away;
+				delete quiet.timed;
+			} else delete quiet[reason];
+		} else {
+			quiet[reason] = now() + minutes * 60000;
+			input.store.expireDrafts("quiet");
+		}
+		saveQuiet(reason);
+	};
+	const expireQuiet = () => {
+		const expired = (["manual", "away", "timed"] as const).filter(
+			(k) => quiet[k] !== undefined && quiet[k] <= now(),
+		);
+		if (expired.length) {
+			for (const k of expired) delete quiet[k];
+			saveQuiet("expired");
+		}
 	};
 
 	const dropProposalAsks = (proposalId: string, reason: string) => {
@@ -264,7 +392,7 @@ export function createPersonRuntime(input: {
 			id: updated.id,
 			title: updated.title,
 		});
-		wakeLoop();
+		wakeLoop("approval");
 		return updated;
 	};
 
@@ -313,31 +441,32 @@ export function createPersonRuntime(input: {
 		sandbox: input.sandbox,
 		luna: input.luna,
 		config: input.config,
-		emit: (ev) => {
-			if (ev.type === "drive_start") lastInterestTopic = ev.topic;
-			if (ev.type === "drive_stage") lastStage = ev.stage;
-			if (ev.type === "drive_thought") {
-				lastThought = ev.text;
-				if (ev.userFocus) lastUserFocus = ev.userFocus;
-			}
-			emit(ev);
-		},
+		emit: onDriveEvent,
+		...(delegatedResearch
+			? {
+					verification: {
+						userId: () => directReplyUser,
+						start: delegatedResearch.verify,
+					},
+				}
+			: {}),
 		onAskCreated: wakeSpeech,
-		shouldDraftAsk: () => {
-			if (unansweredProactive >= input.config.maxUnanswered) return false;
-			const waiting = input.store.openQuestion() !== null;
-			return (
-				input.store
-					.draftAsks()
-					.filter((a) => !a.report && (!waiting || a.kind === "share")).length <
-				2
-			);
-		},
+		shouldDraftAsk,
 		getUnansweredProactive: () => unansweredProactive,
 		...(input.fetcher ? { fetcher: input.fetcher } : {}),
 		now,
 	});
 
+	input.store.onWithdrawal(() => {
+		speechEpoch++;
+		driveAbort?.abort();
+		drive.memory.cancel();
+		input.sandbox.invalidate();
+		delegatedResearch?.sync();
+		lastUserFocus = lastThought = lastInterestTopic = lastError = null;
+		wakeLoop("withdrawal");
+		wakeSpeech();
+	});
 	const executive = createExecutiveEngine({
 		store: input.store,
 		sandbox: input.sandbox,
@@ -345,6 +474,14 @@ export function createPersonRuntime(input: {
 		config: input.config,
 		emit,
 		...(input.onProgress ? { onProgress: input.onProgress } : {}),
+		...(delegatedResearch
+			? {
+					onResearchChanged: delegatedResearch.sync,
+					onDirectReply: (userId: string) => {
+						directReplyUser = userId;
+					},
+				}
+			: {}),
 		getDriveStatus,
 		setQuiet,
 		approveDevelopment,
@@ -375,6 +512,7 @@ export function createPersonRuntime(input: {
 			if (st.error) errors.push(`${st.id}: ${st.error}`);
 		}
 		const added = input.store.upsertFeedItems(result.newItems);
+		if (added && drive.hasNewMaterial()) wakeLoop("material");
 		emit({
 			type: "feed_update",
 			at: t,
@@ -387,7 +525,13 @@ export function createPersonRuntime(input: {
 
 	const tryFlushOneAsk = async (signal: AbortSignal) => {
 		if (speechBusy) return;
+		const before = input.store.research();
 		const drafts = input.store.draftAsks();
+		// A changed file may have returned a promised report to the work queue.
+		if (input.store.research() !== before) {
+			delegatedResearch?.sync();
+			wakeLoop("research");
+		}
 		if (
 			drafts.length === 0 ||
 			(drafts.every((d) => d.kind !== "share") && input.store.openQuestion())
@@ -404,7 +548,7 @@ export function createPersonRuntime(input: {
 			const evaluation = await executive.evaluateAsks(
 				drafts,
 				{
-					quietUntil,
+					quietUntil: effectiveQuiet(),
 					userTyping,
 					foregroundBusy,
 					lastProactiveAt,
@@ -426,7 +570,7 @@ export function createPersonRuntime(input: {
 				foregroundBusy ||
 				userTyping ||
 				paused ||
-				(quietUntil !== null && t < quietUntil)
+				effectiveQuiet() !== null
 			)
 				return;
 			for (const dropped of evaluation.droppedIds) {
@@ -440,7 +584,14 @@ export function createPersonRuntime(input: {
 			}
 			if (evaluation.status === "spoken") {
 				const target = drafts.find((d) => d.id === evaluation.id);
-				if (!target || speechEpoch !== epoch) return;
+				if (
+					!target ||
+					speechEpoch !== epoch ||
+					!turnAllows(input.store.conversation(), target, t) ||
+					!input.store.draftAsks().some((a) => a.id === target.id) ||
+					!currentFinding(input.store, target)
+				)
+					return;
 				deliver(
 					input.store,
 					target,
@@ -464,7 +615,7 @@ export function createPersonRuntime(input: {
 				lastProactiveAt = t;
 				lastReplyAt = t;
 				lastAgentTextLength = evaluation.utterance.length;
-				unansweredProactive++;
+				if (!target.report) unansweredProactive++;
 			} else if (evaluation.status === "held") {
 				if (
 					evaluation.codeGate &&
@@ -502,28 +653,92 @@ export function createPersonRuntime(input: {
 		}
 	};
 
+	const retryDelay = (failures: number) =>
+		failures === 1 ? 5_000 : failures === 2 ? 15_000 : 30_000;
 	const runSpeechLoop = async (signal: AbortSignal) => {
+		let failures = 0;
 		while (!signal.aborted) {
-			if (!paused && !foregroundBusy && !userTyping) {
-				try {
+			let delay = 2_000;
+			try {
+				expireQuiet();
+				if (!paused && !foregroundBusy && !userTyping) {
 					await tryFlushOneAsk(signal);
-				} catch (error) {
-					if (error instanceof BudgetExceededError) {
-						paused = true;
-						lastError = error.message;
-						emit({
-							type: "budget_stop",
-							at: now(),
-							spentUsd: error.spentUsd,
-							limitUsd: error.limitUsd,
-						});
-					}
+					failures = 0;
+				}
+			} catch (error) {
+				if (signal.aborted) return;
+				if (error instanceof BudgetExceededError) {
+					paused = true;
+					lastError = error.message;
+					emit({
+						type: "budget_stop",
+						at: now(),
+						spentUsd: error.spentUsd,
+						limitUsd: error.limitUsd,
+					});
+				} else {
+					// Retain the draft on transient failures. An unchanged prompt
+					// must not be resubmitted on every two-second polling tick.
+					delay = retryDelay(++failures);
+					lastError =
+						"発話判定を保留 " + (error instanceof Error ? error.name : "Error");
+					emit({
+						type: "drive_error",
+						at: now(),
+						message: lastError,
+						backoffMs: delay,
+					});
 				}
 			}
-			await waitSpeechOrTimeout(2_000, signal);
+			await waitSpeechOrTimeout(delay, signal);
 		}
 	};
 
+	// Only explicit file waits need polling. Never scan the workspace or wake
+	// Think while a writer is still changing one of the requested files.
+	const observations = new Map<string, { version: string; since: number }>();
+	const checkArrivals = () => {
+		const tasks = input.store.research();
+		const waiting = tasks.filter((r) => r.files?.length);
+		if (!waiting.length) {
+			observations.clear();
+			return Infinity;
+		}
+		const ready = new Set<string>();
+		for (const task of waiting) {
+			let version = "";
+			try {
+				const versions = task.files!.map((file) => input.sandbox.version(file));
+				if (versions.every(Boolean)) version = versions.join(",");
+			} catch {
+				/* Not a safe regular file yet. */
+			}
+			if (!version) {
+				observations.delete(task.id);
+				continue;
+			}
+			const seen = observations.get(task.id);
+			if (seen?.version !== version)
+				observations.set(task.id, { version, since: now() });
+			else if (now() - seen.since >= 500) ready.add(task.id);
+		}
+		if (ready.size) {
+			input.store.saveResearch(
+				tasks.map((task) => {
+					if (!ready.has(task.id)) return task;
+					observations.delete(task.id);
+					const { files, ...rest } = task;
+					return {
+						...rest,
+						next: "届いた資料を確認 " + files!.join(", "),
+						waitUntil: 0,
+					};
+				}),
+			);
+			wakeLoop("material");
+		}
+		return 1000;
+	};
 	const runLoop = async (signal: AbortSignal) => {
 		while (!signal.aborted) {
 			if (paused || foregroundBusy) {
@@ -541,11 +756,28 @@ export function createPersonRuntime(input: {
 
 			if (signal.aborted || paused || foregroundBusy) continue;
 
-			// Feed checks do not spend a Think call or shorten a planned rest.
-			if (nextThinkAt !== null && nextThinkAt > now()) {
+			let nextFileCheck: number;
+			try {
+				nextFileCheck = checkArrivals();
+			} catch (error) {
+				const backoffMs = retryDelay(++errorStreak);
+				lastError =
+					"資料の到着確認を保留 " +
+					(error instanceof Error ? error.name : "Error");
+				emit({ type: "drive_error", at: now(), message: lastError, backoffMs });
+				await waitWakeOrTimeout(backoffMs, signal);
+				continue;
+			}
+			// Polling by itself does not call Think. New material or a request can wake it.
+			if (waitingForInput && drive.hasNewMaterial()) wakeLoop("material");
+			if (waitingForInput || (nextThinkAt !== null && nextThinkAt > now())) {
 				const feedIn = lastFeedPollAt + input.config.feedIntervalMs - now();
 				await waitWakeOrTimeout(
-					Math.min(nextThinkAt - now(), feedIn > 0 ? feedIn : Infinity),
+					Math.min(
+						(nextThinkAt ?? Infinity) - now(),
+						feedIn > 0 ? feedIn : Infinity,
+						nextFileCheck,
+					),
 					signal,
 				);
 				continue;
@@ -561,6 +793,7 @@ export function createPersonRuntime(input: {
 			driveRunning = true;
 			try {
 				const res = await drive.step(ac.signal);
+				delegatedResearch?.sync();
 				if (
 					signal.aborted ||
 					ac.signal.aborted ||
@@ -575,10 +808,13 @@ export function createPersonRuntime(input: {
 					res.nextThinkInSec,
 					input.config.stepDelayMs,
 					input.store.research(),
+					res.waitForInput,
 				);
+				trigger = planned.source;
 				nextThinkAt = planned.nextThinkAt;
+				waitingForInput = planned.source === "input";
 				emit({ type: "drive_scheduled", at: lastStepAt, ...planned });
-				if (planned.nextThinkAt <= lastStepAt)
+				if (planned.nextThinkAt !== null && planned.nextThinkAt <= lastStepAt)
 					await waitWakeOrTimeout(0, signal);
 				lastError = null;
 				errorStreak = 0;
@@ -596,11 +832,11 @@ export function createPersonRuntime(input: {
 				}
 				if (!ac.signal.aborted && !signal.aborted) {
 					errorStreak++;
+					trigger = "retry";
 					const message =
 						error instanceof Error ? error.message : String(error);
 					lastError = message;
-					const backoffMs =
-						errorStreak === 1 ? 5_000 : errorStreak === 2 ? 15_000 : 30_000;
+					const backoffMs = retryDelay(errorStreak);
 					emit({ type: "drive_error", at: now(), message, backoffMs });
 					await waitWakeOrTimeout(backoffMs, signal);
 				}
@@ -618,7 +854,7 @@ export function createPersonRuntime(input: {
 			foregroundBusy = true;
 			const resumeMemory = drive.memory.cancel();
 			driveAbort?.abort();
-			wakeLoop();
+			wakeLoop("input");
 			// Give the aborted Drive step a brief yield to release cleanly.
 			await sleepAbortable(0, new AbortController().signal);
 			const signal = lifeAbort?.signal ?? new AbortController().signal;
@@ -628,13 +864,9 @@ export function createPersonRuntime(input: {
 				lastReplyAt = now();
 				lastAgentTextLength = res.reply.length;
 				unansweredProactive = 0;
-				if (
-					untilReturn &&
-					!res.quietChanged &&
-					quietUntil !== null &&
-					now() < quietUntil
-				) {
-					setQuiet(0);
+				if (quiet.away !== undefined && !res.quietChanged) {
+					delete quiet.away;
+					saveQuiet("returned");
 				}
 				if (
 					!paused &&
@@ -646,7 +878,8 @@ export function createPersonRuntime(input: {
 				return res.reply;
 			} finally {
 				foregroundBusy = false;
-				wakeLoop();
+				delegatedResearch?.sync();
+				wakeLoop("input");
 				wakeSpeech();
 			}
 		};
@@ -664,7 +897,9 @@ export function createPersonRuntime(input: {
 		start() {
 			if (running) return;
 			running = true;
+			trigger = "start";
 			lifeAbort = new AbortController();
+			delegatedResearch?.sync();
 			loopPromise = runLoop(lifeAbort.signal);
 			speechLoopPromise = runSpeechLoop(lifeAbort.signal);
 		},
@@ -675,7 +910,8 @@ export function createPersonRuntime(input: {
 			running = false;
 			lifeAbort?.abort();
 			driveAbort?.abort();
-			wakeLoop();
+			delegatedResearch?.stop();
+			wakeLoop("resume");
 			wakeSpeech();
 			await Promise.all([
 				loopPromise?.catch(() => undefined),
@@ -694,14 +930,15 @@ export function createPersonRuntime(input: {
 			paused = true;
 			drive.memory.cancel();
 			driveAbort?.abort();
-			wakeLoop();
+			wakeLoop("resume");
 			wakeSpeech();
 			emit({ type: "paused_changed", at: now(), paused: true });
 		},
 
 		resume() {
 			paused = false;
-			wakeLoop();
+			delegatedResearch?.sync();
+			wakeLoop("resume");
 			wakeSpeech();
 			emit({ type: "paused_changed", at: now(), paused: false });
 		},
@@ -711,8 +948,17 @@ export function createPersonRuntime(input: {
 		rejectDevelopment,
 
 		setUserTyping(typing) {
-			if (userTyping !== typing) speechEpoch++;
+			if (userTyping === typing) return;
+			speechEpoch++;
 			userTyping = typing;
+			if (!typing) {
+				// Enter clears the typing flag and submits in the same tick.
+				// Only resume the old draft when no message followed.
+				const epoch = speechEpoch;
+				queueMicrotask(() => {
+					if (epoch === speechEpoch) wakeSpeech();
+				});
+			}
 		},
 
 		submitUserMessage,
@@ -722,7 +968,7 @@ export function createPersonRuntime(input: {
 			return {
 				running,
 				paused,
-				quietUntil,
+				quietUntil: effectiveQuiet(),
 				foregroundBusy,
 				unansweredProactive,
 				drive: getDriveStatus(),

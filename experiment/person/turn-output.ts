@@ -15,6 +15,7 @@ export function clean(s: string): string {
 
 const tools: Record<string, string> = {
 	web_search: "ウェブを検索中",
+	request_research: "調査依頼を処理中",
 	fetch_url: "ページを取得中",
 	memory_search: "記憶を検索中",
 	wiki_read: "調査メモを確認中",

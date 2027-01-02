@@ -2,6 +2,9 @@ import type { PersonStore } from "./store.ts";
 import type { AskDraft, ChatTurn } from "./types.ts";
 
 export function currentFinding(store: PersonStore, draft: AskDraft) {
+	// A sentence may cite a versioned source without itself being a finding.
+	if (!draft.report && draft.refs.some((ref) => store.isSuppressed(ref)))
+		return false;
 	const finding = draft.finding;
 	if (!finding) return true;
 	const note = store.readWiki(finding.id);

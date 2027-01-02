@@ -1,4 +1,5 @@
 import type { LunaClient } from "./luna.ts";
+import { observeResearchMaterials } from "./materials.ts";
 import { isFindingShare, localEvidenceRefs, markReady } from "./turn.ts";
 import { runAskPhase } from "./phases/ask.ts";
 import { runCuriosityPhase } from "./phases/curiosity.ts";
@@ -20,9 +21,12 @@ const MAX_RECENT_QUERIES = 30;
 
 export interface DriveEngine {
 	readonly memory: ReturnType<typeof createMemoryAgent>;
+	hasNewMaterial(): boolean;
+	markReviewed(refs: readonly string[]): void;
 	step(signal: AbortSignal): Promise<{
 		readonly rested: boolean;
 		readonly nextThinkInSec?: number;
+		readonly waitForInput?: boolean;
 		readonly aborted: boolean;
 		readonly rounds: number;
 		readonly thought: string;
@@ -46,11 +50,16 @@ export function createDriveEngine(input: {
 	readonly emit: (event: DriveEvent) => void;
 	readonly onAskCreated?: () => void;
 	readonly shouldDraftAsk?: () => boolean;
+	readonly verification?: {
+		userId(): string | undefined;
+		start(userId: string, goal: string): boolean;
+	};
 	readonly getUnansweredProactive?: () => number;
 	readonly fetcher?: FetchLike;
 	readonly now?: () => number;
 }): DriveEngine {
 	const now = input.now ?? (() => Date.now());
+	const materials = observeResearchMaterials(input.store);
 	const recentQueries: string[] = [];
 	const recentActions: string[] = [];
 	const recentMainStages: string[] = [];
@@ -58,6 +67,7 @@ export function createDriveEngine(input: {
 	let consecutiveKnowledge = 0;
 	let consecutiveCuriosity = 0;
 	let lastUser: string | null = null;
+	let assessed: string | null = null;
 	let askAttempts = 0;
 	let lastSpeech: string | undefined;
 
@@ -99,12 +109,24 @@ export function createDriveEngine(input: {
 		onSummary: (summary) => rememberAction(`[memory] ${summary}`),
 	});
 
+	const active = new Set<AbortController>();
+	input.store.onWithdrawal(() => {
+		for (const ac of active) ac.abort();
+		recentQueries.length = recentActions.length = 0;
+		memory.cancel();
+	});
+
 	return {
 		memory,
+		hasNewMaterial: () => materials.pending().length > 0,
+		markReviewed: materials.consume,
 		recentQueries,
 		recentActions,
 
-		async step(signal) {
+		async step(parent) {
+			const ac = new AbortController();
+			const signal = AbortSignal.any([ac.signal, parent]);
+			const revision = input.store.withdrawalRevision;
 			const hasApprovedDev = input.store
 				.listDevProposals()
 				.some((p) => authorized(p, input.sandbox.dir, now()));
@@ -133,6 +155,7 @@ export function createDriveEngine(input: {
 			let rested = false;
 			let finalThought = "";
 
+			active.add(ac);
 			try {
 				signal.throwIfAborted();
 				// Think has the latest chat even while the memory agent is busy.
@@ -141,14 +164,21 @@ export function createDriveEngine(input: {
 				const unansweredProactive = input.getUnansweredProactive?.() ?? 0;
 				const speechBefore = input.store.speechRevision;
 				const memoryBefore = input.store.memoryRevision;
+				const turnTaken = input.store.hasTurnDraft();
 				const askPressure =
-					askAttempts > 0 || input.store.draftAsks().length > 0;
+					turnTaken || askAttempts > 0 || input.store.draftAsks().length > 0;
+				const newMaterials = materials.pending();
+				const verifyUserId = input.verification?.userId();
 				const {
 					decision,
+					rounds: thinkRounds,
 					targetInterest,
 					targetKnowledgeUnknown,
 					research,
+					researchMaterial,
 					simpleSpeech,
+					pairedSpeech,
+					speakAfterSec,
 				} = await runThinkPhase({
 					store: input.store,
 					luna: input.luna,
@@ -156,14 +186,42 @@ export function createDriveEngine(input: {
 					recentActions,
 					recentStageMix: stageMix(),
 					askPressure,
+					...(verifyUserId ? { verifyUserId } : {}),
+					allowSpeech:
+						!turnTaken &&
+						(input.shouldDraftAsk?.() ?? true) &&
+						(!user || !input.store.isSuppressed(user)),
+					checkTurn:
+						!!user && user !== assessed && !input.store.isSuppressed(user),
 					unansweredProactive,
 					sandboxFiles,
 					workspace: input.sandbox.dir,
+					newMaterials,
 					emit: emitWithHook,
 					signal,
 					now,
 				});
-				rounds++;
+				rounds += thinkRounds;
+				signal.throwIfAborted();
+				if (user !== input.store.latestUserId())
+					throw new DOMException("conversation changed", "AbortError");
+				assessed = user;
+				const stable =
+					speechBefore === input.store.speechRevision &&
+					revision === input.store.withdrawalRevision;
+				// The first Think may choose to work or rest before drafting. Keep
+				// its earliest speech time through subsequent steps of this turn.
+				const conversation = input.store.conversation();
+				if (speakAfterSec && user)
+					input.store.setConversation({
+						...conversation,
+						speechDelay: { userId: user, until: now() + 1000 * speakAfterSec },
+					});
+				const delay = input.store.conversation().speechDelay;
+				const timing =
+					delay && delay.userId === user && delay.until > now()
+						? { notBefore: delay.until }
+						: {};
 				finalThought = decision.thought;
 
 				// Code guards:
@@ -172,9 +230,16 @@ export function createDriveEngine(input: {
 				const stillHasApprovedDev = input.store
 					.listDevProposals()
 					.some((p) => authorized(p, input.sandbox.dir, now()));
-				const canDraftAsk = input.shouldDraftAsk
-					? input.shouldDraftAsk()
-					: input.store.draftAsks().length < 2;
+				const mayDraft = () =>
+					!signal.aborted &&
+					user === input.store.latestUserId() &&
+					!turnTaken &&
+					!input.store.hasTurnDraft() &&
+					!input.store.conversation().wait &&
+					(!user || !input.store.isSuppressed(user)) &&
+					(input.shouldDraftAsk
+						? input.shouldDraftAsk()
+						: input.store.draftAsks().length < 2);
 				const untriagedCount = input.store.listKnowledgeUnknowns([
 					"open",
 				]).length;
@@ -202,14 +267,6 @@ export function createDriveEngine(input: {
 				) {
 					if (untriagedCount > 0) {
 						chosen = "curiosity";
-					} else if (
-						canDraftAsk &&
-						consecutiveKnowledge >= 2 &&
-						recentMainStages.at(-1) !== "ask"
-					) {
-						chosen = "ask";
-					} else if (!recentMainStages.slice(-3).includes("curiosity")) {
-						chosen = "curiosity";
 					} else {
 						chosen = "rest";
 					}
@@ -221,8 +278,6 @@ export function createDriveEngine(input: {
 				) {
 					if (consecutiveKnowledge < 2 && knowledgeInLast5 < 3) {
 						chosen = "knowledge";
-					} else if (canDraftAsk && recentMainStages.at(-1) !== "ask") {
-						chosen = "ask";
 					} else {
 						chosen = "rest";
 					}
@@ -233,12 +288,9 @@ export function createDriveEngine(input: {
 				// specialist a second attempt, then yield until the next turn.
 				if (
 					chosen === "ask" &&
-					(!canDraftAsk ||
+					(!mayDraft() ||
 						askAttempts >= 2 ||
-						input.store.draftAsks().some(isFindingShare) ||
-						(decision.nextAction === "ask" &&
-							!decision.speech &&
-							input.store.draftAsks().some((a) => !a.report && !a.proposalId)))
+						input.store.draftAsks().some(isFindingShare))
 				) {
 					chosen = "rest";
 					askAttempts = 0;
@@ -254,6 +306,55 @@ export function createDriveEngine(input: {
 
 				signal.throwIfAborted();
 
+				// Queue a sentence from existing context before the first await of
+				// the independent work. Never borrow that work's goal or interest.
+				const speech = decision.speech;
+				const direct = chosen === "ask" && decision.nextAction === "ask";
+				if (speech && (direct || pairedSpeech) && mayDraft()) {
+					const waiting = input.store.openQuestion();
+					if (waiting && speech.kind === "question") {
+						rememberAction("[ask] 返答待ちのため質問を保留");
+					} else {
+						const saved = input.store.enqueueAsk({
+							...speech,
+							...timing,
+							whyForUser: direct ? decision.goal : speech.topic,
+							origin: "self_thought",
+							interestId: direct ? (targetInterest?.id ?? null) : null,
+							at: now(),
+						});
+						const draft = saved.ask;
+						if (saved.created && draft) {
+							if (
+								!waiting &&
+								!askPressure &&
+								!unansweredProactive &&
+								stable &&
+								simpleSpeech
+							)
+								markReady(
+									input.store,
+									draft,
+									simpleSpeech === "exchange" ? null : memoryBefore,
+								);
+							emitWithHook({
+								type: "ask_created",
+								...timing,
+								at: now(),
+								id: draft.id,
+								kind: draft.kind,
+								topic: draft.topic,
+								text: draft.text,
+							});
+						}
+						rememberAction(
+							saved.created
+								? "[ask] 発話案を確定"
+								: "[ask] 重複または無効な発話案を見送り",
+						);
+					}
+				}
+				signal.throwIfAborted();
 				// 3. Dispatch to the chosen specialized phase.
 				switch (chosen) {
 					case "curiosity": {
@@ -280,7 +381,11 @@ export function createDriveEngine(input: {
 						let evidence: readonly GatheredEvidence[] =
 							research?.evidence ?? [];
 						const checkpoint = () => {
-							if (!evidence.length) return;
+							if (
+								!evidence.length ||
+								revision !== input.store.withdrawalRevision
+							)
+								return;
 							const tasks = input.store.research();
 							if (research && !tasks.includes(research)) return;
 							const retained = tasks.filter((r) =>
@@ -298,6 +403,7 @@ export function createDriveEngine(input: {
 						signal.addEventListener("abort", checkpoint, { once: true });
 						const knowRes = await runKnowledgePhase({
 							store: input.store,
+							canShare: mayDraft,
 							sandbox: input.sandbox,
 							sandboxFiles,
 							luna: input.luna,
@@ -306,6 +412,7 @@ export function createDriveEngine(input: {
 								? [research.goal, research.next].filter(Boolean).join("\n")
 								: decision.goal,
 							...(research ? { research } : {}),
+							...(researchMaterial ? { researchMaterial } : {}),
 							onEvidence: (items) => {
 								evidence = items;
 							},
@@ -324,6 +431,7 @@ export function createDriveEngine(input: {
 						rounds += knowRes.rounds;
 						if (knowRes.madeNovelChange) askAttempts = 0;
 						const note = knowRes.finding;
+						if (note) materials.consume(note.refs);
 						const report = knowRes.progress;
 						const contextId =
 							research?.userTurnId ??
@@ -391,6 +499,9 @@ export function createDriveEngine(input: {
 							if (ask)
 								emitWithHook({
 									type: "ask_created",
+									...(ask.notBefore !== undefined
+										? { notBefore: ask.notBefore }
+										: {}),
 									at: now(),
 									id: ask.id,
 									kind: ask.kind,
@@ -400,13 +511,18 @@ export function createDriveEngine(input: {
 							break;
 						}
 						if (knowRes.thought) finalThought = knowRes.thought;
-						// Immediately turn newly written Wiki knowledge into a conversational [ask] draft when allowed.
-						// Do NOT reset consecutiveKnowledge here — only main non-knowledge steps or user turns do.
-						if (knowRes.finding && !signal.aborted && canDraftAsk) {
-							if (knowRes.share) {
+						// A finding has value even if no one is waiting for a message.
+						if (
+							knowRes.finding &&
+							!signal.aborted &&
+							knowRes.sharing !== "record" &&
+							mayDraft()
+						) {
+							if (knowRes.share && knowRes.sharing !== "consider") {
 								const finding = knowRes.finding;
 								const result = input.store.enqueueAsk({
 									kind: "share",
+									...timing,
 									topic: finding.title,
 									text: knowRes.share,
 									whyForUser: finding.change,
@@ -422,6 +538,7 @@ export function createDriveEngine(input: {
 									const { id, kind, topic, text } = result.ask;
 									emitWithHook({
 										type: "ask_created",
+										...timing,
 										at: now(),
 										id,
 										kind,
@@ -431,7 +548,10 @@ export function createDriveEngine(input: {
 								}
 								break;
 							}
+							if (knowRes.sharing === "share") break;
 							const askRes = await runAskPhase({
+								mayDraft,
+								...timing,
 								store: input.store,
 								luna: input.luna,
 								config: input.config,
@@ -452,51 +572,10 @@ export function createDriveEngine(input: {
 					}
 					case "ask": {
 						askAttempts++;
-						const speech = decision.nextAction === "ask" && decision.speech;
-						if (speech) {
-							const waiting = input.store.openQuestion();
-							if (waiting && speech.kind === "question") {
-								rememberAction("[ask] 返答待ちのため質問を保留");
-								break;
-							}
-							const stable =
-								speechBefore === input.store.speechRevision &&
-								memoryBefore === input.store.memoryRevision;
-							const saved = input.store.enqueueAsk({
-								...speech,
-								whyForUser: decision.goal,
-								origin: "self_thought",
-								interestId: targetInterest?.id ?? null,
-								at: now(),
-							});
-							const draft = saved.ask;
-							if (saved.created && draft) {
-								if (
-									!waiting &&
-									!askPressure &&
-									!unansweredProactive &&
-									stable &&
-									simpleSpeech
-								) {
-									markReady(input.store, draft);
-								}
-								emitWithHook({
-									type: "ask_created",
-									at: now(),
-									id: draft.id,
-									kind: draft.kind,
-									topic: draft.topic,
-									text: draft.text,
-								});
-							}
-							rememberAction(
-								saved.created
-									? "[ask] 発話案を確定"
-									: "[ask] 重複または無効な発話案を見送り",
-							);
-							break;
-						}
+						if (decision.nextAction === "ask" && decision.speech) break;
 						const askRes = await runAskPhase({
+							mayDraft,
+							...timing,
 							store: input.store,
 							luna: input.luna,
 							config: input.config,
@@ -530,6 +609,20 @@ export function createDriveEngine(input: {
 						if (devRes.completed) memory.afterCommit();
 						break;
 					}
+					case "verify": {
+						if (user && input.verification?.start(user, decision.goal.trim())) {
+							rememberAction("[knowledge] 回答の根拠を検索担当に確認中");
+							emitWithHook({
+								type: "drive_tool",
+								at: now(),
+								stage: "knowledge",
+								name: "request_research",
+								summary: "公開資料で回答を照合中",
+							});
+						}
+						rested = true;
+						break;
+					}
 					case "rest": {
 						rested = true;
 						rememberAction(`[rest] ${decision.goal || "一休み"}`);
@@ -537,6 +630,7 @@ export function createDriveEngine(input: {
 					}
 				}
 
+				materials.consume(newMaterials.flatMap((item) => item.refs));
 				input.emit({
 					type: "drive_done",
 					at: now(),
@@ -550,6 +644,7 @@ export function createDriveEngine(input: {
 					rounds,
 					thought: finalThought,
 					nextThinkInSec: decision.nextThinkInSec,
+					waitForInput: rested && decision.waitForInput && !stillHasApprovedDev,
 				};
 			} catch (error) {
 				if (
@@ -571,6 +666,8 @@ export function createDriveEngine(input: {
 					};
 				}
 				throw error;
+			} finally {
+				active.delete(ac);
 			}
 		},
 	};

@@ -43,7 +43,7 @@ function fixture(summaryEnabled = true) {
 	const dir = mkdtempSync(join(tmpdir(), "person-stream-"));
 	dirs.push(dir);
 	const store = createPersonStore(dir);
-	const config = defaultPersonConfig(dir);
+	const config = { ...defaultPersonConfig(dir), model: "gpt-6-luna" };
 	const writes: string[] = [];
 	const display = createTurnOutput({ write: (s) => writes.push(s) });
 	const visible = () => Bun.stripANSI(writes.join(""));

@@ -1,6 +1,6 @@
 # Person が自分で調べ、相手の番を待ち、約束を果たすための設計案
 
-2027年1月2日　検討案。Person 本体は未変更。
+2027年1月2日　当初の検討案。改修後の仕様と測定結果は[実装記録](./person-initiative-implementation-2027-01-02.md)を参照。
 
 [実モデル20場面の評価](../reports/person-dialogue-20270102/summary.md)　・　[7場面の追試](../reports/person-dialogue-20270102/followup.md)　・　[発話時刻の再集計](../reports/person-dialogue-20270102/speech-timing.csv)　・　[経験と行動時刻の既存設計](./person-experience-and-timing-2027-01-02.md)
 

@@ -86,7 +86,10 @@ describe("person runtime", () => {
 						};
 					}
 					if (req.layer === "think") {
+						if (req.schemaName === "optional_work_relevance")
+							return { value: req.schema.parse({ relevant: true }), usd: 0 };
 						stepIndex++;
+						const workSourceId = JSON.parse(req.prompt).latestUserId;
 						if (stepIndex === 1) {
 							return {
 								value: {
@@ -96,6 +99,7 @@ describe("person runtime", () => {
 									targetInterestId: seed.node.id,
 									targetKnowledgeUnknownId: null,
 									goal: "user/bridgeの興味を追加する",
+									workSourceId,
 								} as never,
 								usd: 0,
 							};
@@ -109,6 +113,7 @@ describe("person runtime", () => {
 									targetInterestId: seed.node.id,
 									targetKnowledgeUnknownId: null,
 									goal: "古地図の暗渠事例を調べる",
+									workSourceId,
 								} as never,
 								usd: 0,
 							};
@@ -118,6 +123,7 @@ describe("person runtime", () => {
 							value: {
 								thought: "コードを書きたいが未承認なので提案と質問に回る",
 								userFocus: "コーヒーの好みをもっと知りたい",
+								workSourceId,
 								nextAction: "dev",
 								targetInterestId: seed.node.id,
 								targetKnowledgeUnknownId: null,
@@ -887,6 +893,7 @@ describe("person runtime", () => {
 
 	test("[knowledge] hands off novel findings to [ask] and caps consecutive knowledge steps at 2", async () => {
 		await withEnv(async ({ dir, store, sandbox }) => {
+			let chooseAsk = false;
 			let askCalls = 0;
 			let knowledgeCalls = 0;
 			let wikiIdx = 0;
@@ -897,7 +904,7 @@ describe("person runtime", () => {
 							value: {
 								thought: "どんどん調べたい",
 								userFocus: "自律Agent",
-								nextAction: "knowledge",
+								nextAction: chooseAsk ? "ask" : "knowledge",
 								targetInterestId: null,
 								targetKnowledgeUnknownId: null,
 								goal: "自律評価ベンチを調べる",
@@ -1015,7 +1022,13 @@ describe("person runtime", () => {
 			expect(askCalls).toBe(2);
 			expect(wikiIdx).toBe(2);
 
-			// Step 3: consecutiveKnowledge === 2 -> redirected directly to [ask], no 3rd [knowledge].
+			// A limit is not a request for a conversation. Keep the independent
+			// positive control: when Think chooses Ask, it still runs.
+			const capped = await runtime.drive.step(new AbortController().signal);
+			expect(capped.rested).toBe(true);
+			expect(askCalls).toBe(2);
+			expect(wikiIdx).toBe(2);
+			chooseAsk = true;
 			await runtime.drive.step(new AbortController().signal);
 			expect(wikiIdx).toBe(2);
 			expect(askCalls).toBe(3);

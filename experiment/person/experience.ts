@@ -248,7 +248,7 @@ export function createExperienceBook(io: {
 				insights,
 			});
 		},
-		context(query: string | undefined) {
+		context(query: string | undefined, forReply = false) {
 			if (!query?.trim()) return;
 			const { rows, insights } = load();
 			if (!rows.length) return;
@@ -270,6 +270,14 @@ export function createExperienceBook(io: {
 			scores.sort((a, b) => b.score - a.score || b.row.at - a.row.at);
 			const matches: Row[] = [];
 			for (const { row } of scores) {
+				// A promised result must go through the versioned report selector
+				// before it can appear as prior experience in an ordinary reply.
+				if (
+					forReply &&
+					(row.reportAskId || row.reportId) &&
+					delivery(row, io.asks()) !== "spoken"
+				)
+					continue;
 				if (valid(row)) matches.push(row);
 				if (matches.length === 2) break;
 			}
@@ -300,10 +308,11 @@ export function createExperienceBook(io: {
 				...(insight ? { selfHypothesis: insight } : {}),
 			};
 		},
-		forget(query: string) {
+		forget(query: string, copied?: (value: string) => boolean) {
 			const current = load();
 			const matches = (id: string, content: string) =>
-				id.toLowerCase() === query || content.toLowerCase().includes(query);
+				id.toLowerCase() === query ||
+				(copied?.(content) ?? content.toLowerCase().includes(query));
 			const rows = current.rows.filter(
 				(r) => !matches(r.id, [r.goal, r.result, r.remaining].join(" ")),
 			);

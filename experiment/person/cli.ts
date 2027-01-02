@@ -9,8 +9,9 @@
 import { createInterface, emitKeypressEvents } from "node:readline";
 import { resolve } from "node:path";
 import { Writable } from "node:stream";
+import { codexWebNoteWriter } from "../../runtime/agenda/web-research.ts";
 import { printAbove } from "../../standalone/chat-loop.ts";
-import { createLunaClient } from "./luna.ts";
+import { createPersonClient } from "./client.ts";
 import { createPersonRuntime } from "./runtime.ts";
 import { createSandbox } from "./sandbox.ts";
 import { createPersonStore, resetPersonData } from "./store.ts";
@@ -56,11 +57,11 @@ Options:
   --feed "<url>"            監視する RSS/Atom/JSON フィードを追加（複数指定可）
   --no-default-feeds        既定の公開ニュースフィードを追加しない
   --data-dir <path>         保存先（既定: data/person）
-  --fresh                   起動前に保存データを初期化する
+  --fresh                   管理対象を退避して初期化する
   --max-usd <num>           安全装置の上限USD（既定: 100, 0で無制限）
   --speak-interval <sec>    自発発話の最短間隔秒（既定: 25）
   --step-delay <ms>         指定時だけ Think の待ち時間を固定（ms）
-  --model <name>            使用モデル（既定: gpt-6-luna）
+  --model <name>            使用モデル（既定: claude-haiku-5-5、gpt-6-luna も選択可）
   --no-summary              進捗と回答を逐次表示し、思考要約を省く
   --no-stream               進捗と逐次表示を省き、回答をまとめて表示
   --quiet-drive             Driveの途中経過表示を隠す
@@ -205,9 +206,11 @@ function formatEvent(ev: DriveEvent, quietDrive: boolean): string | null {
 		case "drive_scheduled":
 			return quietDrive
 				? null
-				: dim(
-						`[think] 次回 ${localTime(ev.nextThinkAt)}（${Math.ceil((ev.nextThinkAt - ev.at) / 1000)}秒後・${ev.source}）`,
-					);
+				: ev.nextThinkAt === null
+					? dim("[think] 入力か新しい資料を待っています")
+					: dim(
+							`[think] 次回 ${localTime(ev.nextThinkAt)}（${Math.ceil((ev.nextThinkAt - ev.at) / 1000)}秒後・${ev.source}）`,
+						);
 		case "drive_error":
 			return yellow(
 				`[drive error] ${clean(ev.message)} (retry in ${Math.round(ev.backoffMs / 1000)}s)`,
@@ -270,7 +273,7 @@ function formatEvent(ev: DriveEvent, quietDrive: boolean): string | null {
 			return dim(ev.paused ? "[drive] 一時停止" : "[drive] 再開");
 		case "budget_stop":
 			return yellow(
-				`[budget] 上限到達のため停止 ($${ev.spentUsd.toFixed(4)} / $${ev.limitUsd.toFixed(2)})`,
+				`[budget] 次回分の予算を確保できず停止 ($${ev.spentUsd.toFixed(4)} / $${ev.limitUsd.toFixed(2)})`,
 			);
 		default:
 			return null;
@@ -284,7 +287,10 @@ async function main() {
 		return;
 	}
 
-	if (opts.fresh) resetPersonData(opts.config.dataDir);
+	if (opts.fresh) {
+		const archive = resetPersonData(opts.config.dataDir);
+		if (archive) console.log("Person の前回データを退避しました " + archive);
+	}
 	const store = createPersonStore(opts.config.dataDir);
 	const sandbox = createSandbox(store.sandboxDir);
 
@@ -305,13 +311,15 @@ async function main() {
 	}
 	for (const url of opts.feeds) store.addFeed(url, url);
 
-	const luna = createLunaClient({
+	const today = () => localTime(Date.now());
+	const luna = await createPersonClient({
 		model: opts.config.model,
 		summaryEnabled: opts.summaryEnabled,
 		store,
 		maxUsd: opts.config.maxUsd,
-		today: () => localTime(Date.now()),
+		today,
 	});
+	const { writer: webResearch } = codexWebNoteWriter({ today });
 
 	let writeLine = (line: string) => {
 		process.stdout.write(`${line}\n`);
@@ -319,10 +327,14 @@ async function main() {
 
 	const output = opts.stream ? createTurnOutput(process.stdout) : null;
 	const pendingLines: string[] = [];
+	store.onWithdrawal(() => {
+		pendingLines.length = 0;
+	});
 	const runtime = createPersonRuntime({
 		store,
 		sandbox,
 		luna,
+		webResearch,
 		config: opts.config,
 		...(output ? { onProgress: output.progress } : {}),
 		emit: (ev) => {
@@ -371,7 +383,11 @@ async function main() {
 		});
 		await shutdown();
 		const u = store.usageSummary();
-		writeLine(dim(`完了: calls=${u.calls} spent=$${u.usd.toFixed(4)}`));
+		writeLine(
+			dim(
+				`完了: calls=${u.calls} settled=$${u.usd.toFixed(4)} reserved=$${u.reservedUsd.toFixed(4)}`,
+			),
+		);
 		return;
 	}
 
@@ -441,7 +457,7 @@ async function main() {
 					[
 						`running=${st.running} paused=${st.paused} busy=${st.foregroundBusy} unanswered=${st.unansweredProactive} knowledgeUnknowns=${activeKnowledgeUnknowns}`,
 						`quietUntil=${st.quietUntil ? localTime(st.quietUntil) : "none"} nextThink=${st.drive.nextThinkAt ? localTime(st.drive.nextThinkAt) : "-"}`,
-						`usage: calls=${st.usage.calls} spent=$${st.usage.usd.toFixed(4)}`,
+						`usage: calls=${st.usage.calls} settled=$${st.usage.usd.toFixed(4)} reserved=$${st.usage.reservedUsd.toFixed(4)}`,
 						`drive: running=${st.drive.running} stage=${st.drive.lastStage ?? "-"} userFocus=${clean(st.drive.lastUserFocus ?? "-")} lastError=${st.drive.lastError ?? "-"}`,
 					].join("\n"),
 				);
@@ -594,6 +610,7 @@ async function main() {
 				return false;
 			}
 			case "/asks": {
+				const live = new Set(store.draftAsks().map((a) => a.id));
 				const list = store.listAsks().slice(-15);
 				writeLine(
 					list.length === 0
@@ -601,7 +618,7 @@ async function main() {
 						: list
 								.map(
 									(a) =>
-										`- [${a.status}/${a.kind}] ${a.id} ${clean(a.topic)}\n  ${clean(a.text)}\n  ${dim(clean(a.whyForUser))}`,
+										`- [${a.status === "draft" && !live.has(a.id) ? "expired" : a.status}/${a.kind}] ${a.id} ${clean(a.topic)}\n  ${clean(a.text)}\n  ${dim(clean(a.whyForUser))}`,
 								)
 								.join("\n"),
 				);
@@ -721,7 +738,11 @@ async function main() {
 					return false;
 				}
 				const count = store.forgetMemories(arg);
-				writeLine(`忘却しました: ${count} 件`);
+				writeLine(
+					count
+						? "再利用を停止しました " + count + " 件"
+						: "一致する記録が見つかりませんでした",
+				);
 				return false;
 			}
 			default:
@@ -742,7 +763,9 @@ async function main() {
 		await shutdown();
 		const u = store.usageSummary();
 		process.stdout.write(
-			dim(`完了: calls=${u.calls} spent=$${u.usd.toFixed(4)}\n`),
+			dim(
+				`完了: calls=${u.calls} settled=$${u.usd.toFixed(4)} reserved=$${u.reservedUsd.toFixed(4)}\n`,
+			),
 		);
 	};
 

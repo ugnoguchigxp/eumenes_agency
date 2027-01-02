@@ -3,8 +3,17 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { zodTextFormat } from "openai/helpers/zod";
-import type { LunaClient, ToolTurnRequest, ToolTurnResult } from "../luna.ts";
-import type { FetchLike } from "../web.ts";
+import {
+	codexWebNoteWriter,
+	type NoteWriter,
+} from "../../../runtime/agenda/web-research.ts";
+import {
+	StructuredOutputError,
+	type LunaClient,
+	type ToolTurnRequest,
+	type ToolTurnResult,
+} from "../luna.ts";
+import { parseFeedText, type FetchLike } from "../web.ts";
 import { createPersonRuntime } from "../runtime.ts";
 import { createPersonStore } from "../store.ts";
 import { createSandbox } from "../sandbox.ts";
@@ -62,6 +71,8 @@ function fixture(
 	opts: {
 		interval?: number;
 		fetcher?: FetchLike;
+		webResearch?: NoteWriter;
+		stepDelayMs?: number | null;
 		previousQuestionMsAgo?: number;
 	} = {},
 ) {
@@ -81,6 +92,10 @@ function fixture(
 			refs: string[];
 		},
 		thinkPrompt: "",
+		thinkInstructions: "",
+		verificationOffered: [] as boolean[],
+		think: {} as Record<string, unknown>,
+		workRelevant: true,
 		interestId: null as string | null,
 		initiative: null as string | null,
 		taskId: null as string | null,
@@ -88,7 +103,11 @@ function fixture(
 		gate: async (_prompt: string): Promise<unknown> => {
 			throw new Error("unexpected gate");
 		},
-		stage: (_name: string, _prompt: string): unknown => {
+		stage: (
+			_name: string,
+			_prompt: string,
+			_request: Parameters<LunaClient["completeStructured"]>[0],
+		): unknown => {
 			throw new Error("unexpected stage");
 		},
 		emit: (_event: DriveEvent) => {},
@@ -100,7 +119,20 @@ function fixture(
 		},
 		async completeStructured(r) {
 			calls.push(r.schemaName);
-			if (r.layer === "think") state.thinkPrompt = r.prompt;
+			if (r.schemaName === "optional_work_relevance")
+				return {
+					value: r.schema.parse({ relevant: state.workRelevant }),
+					usd: 0,
+				};
+			if (r.layer === "think") {
+				state.thinkPrompt = r.prompt;
+				state.thinkInstructions = r.instructions;
+				state.verificationOffered.push(
+					JSON.stringify(zodTextFormat(r.schema, r.schemaName).schema).includes(
+						'"verify"',
+					),
+				);
+			}
 			const value =
 				r.layer === "memory"
 					? {
@@ -123,10 +155,11 @@ function fixture(
 								...(r.prompt.includes('"research"')
 									? { targetResearchId: state.taskId }
 									: {}),
+								...state.think,
 							}
 						: r.layer === "gate"
 							? await state.gate(r.prompt)
-							: state.stage(r.schemaName, r.prompt);
+							: state.stage(r.schemaName, r.prompt, r);
 			return {
 				value: r.layer === "memory" ? (value as never) : r.schema.parse(value),
 				usd: 0,
@@ -155,9 +188,10 @@ function fixture(
 		sandbox,
 		luna,
 		...(opts.fetcher ? { fetcher: opts.fetcher } : {}),
+		...(opts.webResearch ? { webResearch: opts.webResearch } : {}),
 		config: {
 			...defaultPersonConfig(dir),
-			stepDelayMs: 60000,
+			stepDelayMs: opts.stepDelayMs === undefined ? 60000 : opts.stepDelayMs,
 			speakIntervalSec: opts.interval ?? 0,
 		},
 		now: () => state.time,
@@ -168,6 +202,169 @@ function fixture(
 	});
 	return { store, sandbox, state, runtime, dir, calls, events };
 }
+
+test("the Agenda search writer runs beside replies and delivers the sourced result once", async () => {
+	const goal = "市が公開した橋の開通資料を調べる";
+	const user =
+		"手元の情報を先に教えて。あと橋の開通資料を調べて。個人用メモは A123。";
+	const source = "https://example.org/bridge";
+	const search = Promise.withResolvers<string>();
+	const started = Promise.withResolvers<string>();
+	const { writer } = codexWebNoteWriter({
+		today: () => "2027-01-02",
+		turn: async (prompt) => {
+			started.resolve(prompt);
+			return { text: await search.promise, searches: 1, usage: null };
+		},
+	});
+	const { runtime, store, state, calls } = fixture({ webResearch: writer });
+	const nextReply = Promise.withResolvers<ToolTurnResult>();
+	const replies = [
+		tool("request_research", { goal, quote: user, web: true }),
+		done("手元の資料では建設中です。開通資料も確認します。"),
+	];
+	state.tools = async (request) => {
+		expect(request.tools.map((item) => item.name)).not.toContain("web_search");
+		expect(request.tools.map((item) => item.name)).not.toContain("fetch_url");
+		return replies.shift() ?? nextReply.promise;
+	};
+	state.gate = async () => gateReply(store.draftAsks()[0]!.id, "report");
+	runtime.start();
+	try {
+		expect(await runtime.submitUserMessage(user)).toContain("建設中です");
+		const prompt = await started.promise;
+		expect(prompt).toEndWith(goal);
+		expect(prompt).not.toContain("A123");
+		expect(store.research()[0]).toMatchObject({
+			goal,
+			web: true,
+			notify: "completion",
+		});
+		const second = runtime.submitUserMessage("別件を教えて");
+		await waitFor(() => runtime.status().foregroundBusy);
+		search.resolve(
+			`題: 橋の開通\n要約: 市は4月1日開通と発表しました。\n---\n経緯と開通時刻の詳細。\n\n## 出典\n- [市の発表](${source})`,
+		);
+		await waitFor(() => store.draftAsks().some((a) => !!a.report));
+		expect(store.recentChat().some((m) => m.report)).toBeFalse();
+		nextReply.resolve(done("別件の回答です。"));
+		expect(await second).toBe("別件の回答です。");
+		await waitFor(() => store.recentChat().some((m) => !!m.report));
+		const reports = store.recentChat().filter((m) => m.report);
+		expect(reports).toHaveLength(1);
+		expect(reports[0]?.text).toContain(source);
+		expect(store.readWiki("橋の開通")).toMatchObject({
+			refs: expect.arrayContaining([source]),
+			body: expect.stringContaining("開通時刻の詳細"),
+		});
+		expect(store.research()).toHaveLength(0);
+		expect(store.draftAsks()).toHaveLength(0);
+		expect(calls).not.toContain("search");
+	} finally {
+		nextReply.resolve(done());
+		await runtime.stop();
+	}
+});
+
+test("a repeated queued search uses one job and a cancelled result cannot create a note or report", async () => {
+	const searches: AbortSignal[] = [];
+	const result = Promise.withResolvers<Awaited<ReturnType<NoteWriter>>>();
+	const { runtime, store, state } = fixture({
+		webResearch: async (_, _delegate, signal) => {
+			searches.push(signal!);
+			return result.promise;
+		},
+	});
+	const goal = "橋の開通を調べる";
+	const say = (quote: string, args = {}) => {
+		let sent = false;
+		state.tools = async () => {
+			if (sent) return done();
+			sent = true;
+			return tool("request_research", { goal, quote, web: true, ...args });
+		};
+		return runtime.submitUserMessage(quote);
+	};
+	runtime.start();
+	try {
+		await say("橋について調べて");
+		await waitFor(() => searches.length === 1);
+		const id = store.research()[0]!.id;
+		await say("同じ橋の検索をお願い");
+		expect(store.research().map((task) => task.id)).toEqual([id]);
+		await say("その調査は取り消して", { resumeId: id, cancel: true });
+		expect(searches).toHaveLength(1);
+		expect(searches[0]?.aborted).toBeTrue();
+		result.resolve({
+			title: "取消済み",
+			summary: "古い調査結果",
+			markdown: "## 出典\n- [資料](https://example.org/old)",
+		});
+		await Bun.sleep(0);
+		expect(store.research()).toEqual([]);
+		expect(store.listWiki()).toEqual([]);
+		expect(store.draftAsks()).toEqual([]);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("an unfinished delegated search is saved on shutdown and resumes on startup", async () => {
+	const old = Promise.withResolvers<Awaited<ReturnType<NoteWriter>>>();
+	const searches: AbortSignal[] = [];
+	const { dir, runtime, store } = fixture({
+		webResearch: async (_, _delegate, signal) => {
+			searches.push(signal!);
+			return searches.length === 1
+				? old.promise
+				: {
+						title: "再開した調査",
+						summary: "開通は4月1日です。",
+						markdown: "## 出典\n- [公開資料](https://example.org/bridge)",
+					};
+		},
+	});
+	const user = store.appendChat({
+		role: "user",
+		text: "橋の開通を調べて",
+		at: 1,
+		refs: [],
+	});
+	store.saveResearch([
+		{
+			id: "bridge",
+			goal: user.text,
+			userTurnId: user.id,
+			web: true,
+			notify: "asked",
+		},
+	]);
+	runtime.start();
+	try {
+		await waitFor(() => searches.length === 1);
+		await runtime.stop();
+		expect(searches[0]?.aborted).toBeTrue();
+		expect(createPersonStore(dir).research()[0]?.id).toBe("bridge");
+		runtime.start();
+		await waitFor(() =>
+			store.draftAsks().some((a) => a.report?.requestId === "bridge"),
+		);
+		old.resolve({
+			title: "古い調査",
+			summary: "古い結果",
+			markdown: "## 出典\n- [古い資料](https://example.org/old)",
+		});
+		await Bun.sleep(0);
+		expect(searches).toHaveLength(2);
+		expect(store.research()).toEqual([]);
+		expect(store.draftAsks().map((a) => a.request?.notify)).toEqual(["asked"]);
+		expect(store.listWiki().map((note) => note.title)).toEqual([
+			"再開した調査",
+		]);
+	} finally {
+		await runtime.stop();
+	}
+});
 
 test("idle and ordinary turns use no followup schema or extra calls, timed quiet survives speech", async () => {
 	const { state, runtime, calls, store } = fixture();
@@ -453,6 +650,11 @@ test("same-clock Wiki changes invalidate only the associated finding; forgotten 
 		text: source.text,
 		refs: [source.id],
 	});
+	const independent = store.enqueueAsk({
+		...base,
+		topic: "空",
+		text: "雲の高さ",
+	}).ask!;
 	const linked = store.enqueueAsk({
 		...base,
 		topic: "花",
@@ -463,7 +665,9 @@ test("same-clock Wiki changes invalidate only the associated finding; forgotten 
 	const restored = createPersonStore(dir);
 	expect(restored.recentChat()).toHaveLength(0);
 	expect(restored.draftAsks().map((a) => a.id)).not.toContain(linked.id);
-	expect(restored.draftAsks().map((a) => a.id)).toContain(ask.id);
+	expect(restored.draftAsks().map((a) => a.id)).toEqual([independent.id]);
+	expect(restored.listAsks().find((a) => a.id === ask.id)?.text).toBe(ask.text);
+	expect(restored.draftAsks().map((a) => a.id)).not.toContain(ask.id);
 	expect(restored.enqueueAsk({ ...base, refs: [source.id] }).created).toBe(
 		false,
 	);
@@ -493,6 +697,308 @@ const note = {
 	openQuestions: [],
 	append: false,
 };
+
+for (const action of ["curiosity", "knowledge", "ask"] as const) {
+	test(`declining unrelated ${action} preserves only an independent conversational sentence`, async () => {
+		const { runtime, store, state, calls, events } = fixture();
+		await runtime.submitUserMessage("庭の手入れを考えよう");
+		await runtime.submitUserMessage("今朝は雲の形が面白かったよ");
+		const current = store.latestUserId()!;
+		state.next = action;
+		if (action === "ask")
+			state.interestId = store.seedInterest("剪定", "庭の手入れ").node.id;
+		state.workRelevant = false;
+		state.think = {
+			goal: "庭の剪定方法",
+			workSourceId: action === "curiosity" ? null : current,
+			speech: {
+				kind: "question",
+				text: "どんな形に見えた？",
+				topic: "雲",
+				refs: [current],
+			},
+		};
+		const signal = controller().signal;
+		try {
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				rested: true,
+				waitForInput: true,
+			});
+			expect(calls.filter((n) => n === "optional_work_relevance")).toHaveLength(
+				action === "curiosity" ? 0 : 1,
+			);
+			expect(calls).not.toContain("knowledge");
+			expect(calls).not.toContain("curiosity_output");
+			expect(calls).not.toContain("ask_draft_output");
+			const drafts = store.draftAsks();
+			if (action === "ask") {
+				expect(drafts).toHaveLength(0);
+			} else {
+				expect(drafts).toHaveLength(1);
+				expect(drafts[0]).toMatchObject({
+					whyForUser: "雲",
+					interestId: null,
+					refs: [current],
+				});
+				expect(
+					events.find((e) => e.type === "drive_stage" && e.turn),
+				).toMatchObject({ turn: { speech: "question", wait: null } });
+				expect(
+					events.some((e) => e.type === "drive_stage" && e.turn?.withheld),
+				).toBeFalse();
+				expect(
+					await runtime.executive.evaluateAsks(drafts, speechGate, signal),
+				).toMatchObject({
+					status: "spoken",
+					reason: "ready_in_think",
+					utterance: "どんな形に見えた？",
+				});
+				expect(calls).not.toContain("ask_gate");
+			}
+		} finally {
+			await runtime.stop();
+		}
+	});
+}
+
+test("a rejected task cannot carry an older topic into a paired sentence through mixed references", async () => {
+	const { runtime, store, state } = fixture();
+	await runtime.submitUserMessage("庭の手入れを考えよう");
+	const old = store.latestUserId()!;
+	await runtime.submitUserMessage("雲の話をしよう");
+	const current = store.latestUserId()!;
+	state.next = "knowledge";
+	state.workRelevant = false;
+	state.think = { goal: "剪定", workSourceId: current };
+	state.speech = {
+		kind: "question",
+		text: "庭木も気になる？",
+		topic: "剪定",
+		refs: [old, current],
+	};
+	try {
+		expect((await runtime.drive.step(controller().signal)).rested).toBeTrue();
+		expect(store.draftAsks()).toEqual([]);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("switching from booking UI through snacks, motors and robots suspends optional work and keeps an accepted request", async () => {
+	const { runtime, store, state, calls } = fixture();
+	const original = store.appendChat({
+		role: "user",
+		text: "予約サービスでの自己決定をABテストで測れますか？",
+		at: state.time,
+		refs: [],
+	});
+	const unknown = store.addKnowledgeUnknown({
+		topic: "広告型予約UIの二軸評価設計",
+		question: "予約数と比較・納得をどう測るか",
+		why: "直接測った根拠が不足",
+	}).unknown!;
+	store.updateKnowledgeUnknown(unknown.id, "pursue");
+	state.think = {
+		workSourceId: original.id,
+		targetKnowledgeUnknownId: unknown.id,
+		goal: unknown.question,
+	};
+	const signal = controller().signal;
+	try {
+		for (const [index, text] of [
+			"他の話題に切り替えよう。柿の種がどうやってうまれたかのエピソードしってる？",
+			"アイスクリームコーンを深堀りしてみたいな",
+			"ニコラ・テスラがモーターの発明者であってますよね？",
+			"モーターには必ず磁石が必要になりますか？",
+			"レアアースって大体磁石じゃないですか、何処で使いますか？",
+			"2027年はロボットの年になるそうです。ロボットを作る上で何が重要パーツになりますか？",
+			"逆に発想の転換で大きく前進したプロダクトとか、機器とかありますか？",
+		].entries()) {
+			await runtime.submitUserMessage(text);
+			state.next = index % 2 === 0 ? "knowledge" : "ask";
+			if (index === 2) {
+				state.think.workSourceId = store.latestUserId();
+				state.workRelevant = false;
+			}
+			expect(await runtime.drive.step(signal)).toMatchObject({
+				rested: true,
+				waitForInput: true,
+			});
+			state.think.workSourceId = original.id;
+			state.workRelevant = true;
+		}
+		expect(calls).not.toContain("knowledge");
+		expect(calls).not.toContain("ask_draft_output");
+		expect(
+			calls.filter((name) => name === "optional_work_relevance"),
+		).toHaveLength(1);
+		expect(store.getKnowledgeUnknown(unknown.id)?.status).toBe("pursue");
+
+		const request = {
+			id: "promised",
+			goal: "予約UIの比較指標の資料を確認",
+			userTurnId: original.id,
+			notify: "asked",
+		} as const;
+		store.saveResearch([request]);
+		state.next = "knowledge";
+		state.taskId = request.id;
+		const results = [
+			tool("web_search", { query: "予約UI 比較指標" }),
+			done("指標候補"),
+		];
+		state.tools = async () => results.shift() ?? done();
+		state.stage = () => ({
+			...edit,
+			decision: "skip",
+			progress: {
+				status: "complete",
+				summary: "予約と比較指標の違い",
+				remaining: "",
+				waitMinutes: 0,
+			},
+		});
+		expect((await runtime.drive.step(signal)).rested).toBeFalse();
+		expect(store.draftAsks()[0]?.report?.requestId).toBe(request.id);
+		expect(calls.filter((name) => name === "search")).toHaveLength(1);
+
+		const user = store.appendChat({
+			role: "user",
+			text: "予約サービスの話に戻ろう。比較のしやすさを測る指標はありますか？",
+			at: state.time,
+			refs: [],
+		});
+		state.think.workSourceId = user.id;
+		state.stage = () => {
+			throw Error("unexpected phase");
+		};
+		expect((await runtime.drive.step(signal)).rested).toBeFalse();
+		expect(calls.at(-1)).toBe("knowledge");
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("after a topic change, rest waits for a new source and the same source cannot wake research twice", async () => {
+	const goal = "予約UIにおける比較行動の測定";
+	const url = "https://example.org/new-booking-study";
+	const rss = `<rss><channel><item><title>${goal}</title><link>${url}</link><guid>new</guid><description>公開された実測資料</description></item></channel></rss>`;
+	const { runtime, state, store, events, calls } = fixture({
+		stepDelayMs: null,
+		fetcher: async () => new Response(rss),
+	});
+	const feed = store.addFeed(
+		"調査フィード",
+		"https://example.org/feed.xml",
+	).source;
+	const old = store.appendChat({
+		role: "user",
+		text: goal,
+		at: state.time,
+		refs: [],
+	});
+	store.appendChat({
+		role: "user",
+		text: "モーターには磁石が必要ですか？",
+		at: state.time,
+		refs: [],
+	});
+	state.next = "knowledge";
+	state.think = { workSourceId: old.id, goal, nextThinkInSec: 1 };
+	state.tools = async (request) => {
+		expect(JSON.stringify(request.input)).toContain(url);
+		return done();
+	};
+	state.emit = (event) => {
+		if (event.type === "drive_scheduled" && event.nextThinkAt !== null)
+			state.time = event.nextThinkAt;
+	};
+	store.writeWiki({
+		id: "earlier",
+		title: goal,
+		body: "以前のメモ",
+		origins: ["self_thought"],
+	});
+	runtime.start();
+	try {
+		await waitFor(() =>
+			events.some(
+				(event) => event.type === "drive_scheduled" && event.source === "input",
+			),
+		);
+		const article = parseFeedText(rss, feed.id, feed.name, state.time)[0]!;
+		// The new source, rather than the preceding user turn, supports this retry.
+		state.think.workSourceId = `feed:${article.id}`;
+		const added = await runtime.pollFeedsNow();
+		expect(added).toBe(1);
+		await waitFor(() => calls.includes("knowledge"));
+		await waitFor(
+			() =>
+				events.filter(
+					(event) =>
+						event.type === "drive_scheduled" && event.source === "input",
+				).length === 2,
+		);
+		expect(await runtime.pollFeedsNow()).toBe(0);
+		expect(calls.filter((name) => name === "knowledge")).toHaveLength(1);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+test("six editorial items repeat only editing and preserve the same evidence for the note", async () => {
+	const { runtime, state, store, calls } = fixture();
+	const user = store.appendChat({
+		role: "user",
+		text: "予約サービスのABテストで比べる指標の資料に戻ろう",
+		at: state.time,
+		refs: [],
+	});
+	state.next = "knowledge";
+	state.think = { workSourceId: user.id, goal: "予約UIの二軸評価" };
+	const responses = [
+		tool("web_search", { query: "validated scales perceived choice autonomy" }),
+		done("予約転換と選択の納得度"),
+	];
+	state.tools = async () => responses.shift() ?? done();
+	const prompts: string[] = [];
+	state.stage = (name, prompt, request) => {
+		if (name === "knowledge_editorial") {
+			prompts.push(prompt);
+			expect(request.instructions).toContain("最大5件");
+			if (prompts.length === 1) {
+				const parsed = request.schema.safeParse({
+					...edit,
+					whatToInclude: Array(6).fill("指標候補"),
+				});
+				if (parsed.success) throw Error("six items must fail validation");
+				expect(parsed.error.issues[0]).toMatchObject({
+					path: ["whatToInclude"],
+					code: "too_big",
+				});
+				throw new StructuredOutputError(name, parsed.error.issues);
+			}
+			expect(request.instructions).toContain(
+				"前回は whatToInclude の上限を超えました",
+			);
+			return edit;
+		}
+		expect(name).toBe("knowledge_note_draft");
+		expect(prompt).toContain("https://example.org/river");
+		return { ...note, sharing: "record" };
+	};
+	try {
+		await runtime.drive.step(controller().signal);
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]).toBe(prompts[0]!);
+		expect(calls.filter((name) => name === "search")).toHaveLength(1);
+		expect(store.readWiki("river")?.refs).toContain(
+			"https://example.org/river",
+		);
+	} finally {
+		await runtime.stop();
+	}
+});
 
 test("without a goal or new input, Drive investigates and hands the exact finding to ask", async () => {
 	const { state, store, runtime, calls } = fixture();
@@ -809,6 +1315,41 @@ const simple = {
 	text: "描き留めたくなるのはどんな一瞬？",
 	refs: [],
 };
+
+test("only the initial seed choice gets search guidance, and a grounded Ask survives memory changes during Think and cooldown", async () => {
+	const { store, state, runtime, calls } = fixture({ interval: 25 });
+	const signal = controller().signal;
+	store.seedInterest("空の色", "何を観察するか");
+	try {
+		await runtime.drive.step(signal);
+		expect(state.thinkInstructions).toContain("会話前の seed");
+		await runtime.submitUserMessage("街のスケッチを始めたよ");
+		const id = store.latestUserId()!;
+		state.next = "ask";
+		state.speech = { ...simple, refs: [id] };
+		state.think = { workSourceId: id };
+		state.emit = (event) => {
+			if (event.type === "drive_stage" && event.turn)
+				store.addMemory({ text: "庭の花", origin: "user" });
+		};
+		await runtime.drive.step(signal);
+		expect(state.thinkInstructions).not.toContain("会話前の seed");
+		const drafts = store.draftAsks();
+		store.addMemory({ text: "夜は読書", origin: "user" });
+		const gate = { ...speechGate, lastAgentSpokeAt: state.time };
+		state.time += 26000;
+		expect(
+			await runtime.executive.evaluateAsks(drafts, gate, signal),
+		).toMatchObject({
+			reason: "ready_in_think",
+			utterance: simple.text,
+		});
+		expect(calls).not.toContain("ask_gate");
+	} finally {
+		await runtime.stop();
+	}
+});
+
 test("one Think finishes a simple question, still subject to timing and user activity", async () => {
 	const { state, store, runtime, calls } = fixture();
 	state.next = "ask";
@@ -870,8 +1411,20 @@ for (const condition of [
 			if (condition === "expired") state.time += 30_000;
 			if (condition === "multiple")
 				store.enqueueAsk({ ...base, at: state.time });
-			state.gate = async () => gateReply(draft.id);
-			await runtime.executive.evaluateAsks(
+			let target = draft;
+			if (condition === "new chat") {
+				expect(store.draftAsks()).toEqual([]);
+				expect(
+					await runtime.executive.evaluateAsks([draft], speechGate, signal),
+				).toMatchObject({ status: "dropped", reason: "conversation_changed" });
+				expect(calls).toEqual(["think_decision"]);
+				target = store.enqueueAsk({
+					...base,
+					text: "新しい話に関する発見",
+				}).ask!;
+			}
+			state.gate = async () => gateReply(target.id);
+			const evaluation = await runtime.executive.evaluateAsks(
 				store.draftAsks(),
 				{
 					...speechGate,
@@ -880,6 +1433,8 @@ for (const condition of [
 				signal,
 			);
 			expect(calls).toEqual(["think_decision", "ask_gate"]);
+			if (condition === "new chat")
+				expect(evaluation).toMatchObject({ status: "spoken", id: target.id });
 		},
 	);
 }
@@ -897,12 +1452,13 @@ test("an unproductive Ask gets one retry and yields, a user turn resets the pres
 		"ask_draft_output",
 		"think_decision",
 	]);
-	store.appendChat({
+	const user = store.appendChat({
 		role: "user",
 		text: "新しい相談",
 		at: state.time,
 		refs: [],
 	});
+	state.think = { workSourceId: user.id };
 	await runtime.drive.step(signal);
 	expect(calls.filter((x) => x === "ask_draft_output")).toHaveLength(3);
 });
@@ -1572,6 +2128,11 @@ for (const source of ["memory_search", "wiki_read"] as const) {
 			store.writeWiki({ id: "river", title: "古地図", body: "水門を発見" });
 		state.next = "knowledge";
 		state.initiative = "self";
+		state.interestId = store.spawnInterest({
+			topic: "地図",
+			why: "自分の調査",
+			derivedFrom: null,
+		}).node.id;
 		let n = 0;
 		state.tools = async () =>
 			n++ === 0
@@ -1754,4 +2315,319 @@ test("forgetting the memory used for a new note also withdraws its pending share
 	expect(next.draftAsks()).toHaveLength(0);
 	expect(next.readWiki("river")).toBeNull();
 	expect(next.experience.context("地図")).toBeUndefined();
+});
+
+const verifyGoal = "川辺市立資料館の開館年と移転年を市の沿革で照合する";
+const checkedNote = {
+	title: "資料館の沿革",
+	summary: "市の沿革によると、開館は1980年、移転は1995年です。",
+	markdown:
+		"開館と移転を区別。\n\n## 出典\n- [市の沿革](https://example.org/history)",
+};
+
+test("a promised completion is delivered once without resolving the assistant's open reply question", async () => {
+	const { runtime, store, state, events, calls } = fixture({
+		interval: 25,
+		stepDelayMs: null,
+		webResearch: async () => checkedNote,
+	});
+	const quote = "資料館の沿革を確認したら教えて";
+	const replies = [
+		tool("request_research", {
+			quote,
+			goal: verifyGoal,
+			notify: "completion",
+			web: true,
+		}),
+		done("確認してお知らせします。訪問日はいつですか？"),
+	];
+	state.tools = async () => replies.shift()!;
+	await runtime.submitUserMessage(quote);
+	const reply = store.recentChat(1)[0]!;
+	const wait = {
+		mode: "question",
+		sourceId: reply.id,
+		until: "日程の返事",
+	} as const;
+	state.think = { waitForInput: true, wait };
+	state.gate = async (prompt) => {
+		const candidates = JSON.parse(prompt).candidates;
+		expect(candidates).toHaveLength(1);
+		expect(candidates[0].report).toBeTrue();
+		return gateReply(candidates[0].id, "report");
+	};
+	runtime.start();
+	try {
+		await waitFor(
+			() => !!store.draftAsks()[0]?.report && !!store.conversation().wait,
+		);
+		const [report] = store.draftAsks();
+		store.enqueueAsk({ ...base, at: state.time });
+		runtime.setUserTyping(true);
+		state.time += 26000;
+		runtime.setUserTyping(false);
+		await waitFor(() => events.some((e) => e.type === "ask_spoken"));
+		expect(store.recentChat(1)[0]).toMatchObject({
+			text: report!.text,
+			purpose: "report",
+		});
+		expect(store.conversation().wait).toEqual(wait);
+		expect(runtime.status().unansweredProactive).toBe(0);
+		expect(store.draftAsks().map((d) => d.text)).toEqual([base.text]);
+		expect(
+			(
+				await runtime.executive.evaluateAsks(
+					store.draftAsks(),
+					speechGate,
+					controller().signal,
+				)
+			).status,
+		).toBe("held");
+		expect(calls.filter((c) => c === "ask_gate")).toHaveLength(1);
+	} finally {
+		await runtime.stop();
+	}
+});
+
+for (const correctsReply of [true, false]) {
+	test(`a question permits a sourced correction but no optional follow-up (correction=${correctsReply})`, async () => {
+		const { runtime, store, state, calls, events } = fixture({
+			interval: 25,
+			stepDelayMs: null,
+			webResearch: async () => checkedNote,
+		});
+		// The date differs by just one field. Treating this as a near-duplicate
+		// of the lookup result would suppress the correction before Gate.
+		state.tools = async () =>
+			done(
+				"市の沿革によると、開館は1995年、移転は1995年です。いつ行く予定ですか？",
+			);
+		await runtime.submitUserMessage("資料館の開館年は？");
+		const id = store.latestUserId()!;
+		const reply = store.recentChat(1)[0]!;
+		const wait = {
+			mode: "question",
+			sourceId: reply.id,
+			until: "予定の返事",
+		} as const;
+		state.next = "verify";
+		state.think = {
+			goal: verifyGoal,
+			workSourceId: id,
+			waitForInput: true,
+			wait,
+		};
+		state.gate = async (prompt) => {
+			const [candidate] = JSON.parse(prompt).candidates;
+			expect(candidate.verifiesReply).toBe(reply.id);
+			return {
+				...gateReply(candidate.id),
+				correctsReply,
+				utterance: correctsReply ? checkedNote.summary : "展示も豊富です。",
+			};
+		};
+		runtime.start();
+		try {
+			await waitFor(() => store.listWiki().length === 1);
+			expect(store.draftAsks()).toHaveLength(1);
+			expect(calls).not.toContain("ask_gate");
+			runtime.setUserTyping(true);
+			state.time += 26000;
+			runtime.setUserTyping(false);
+			await waitFor(() =>
+				events.some((e) => e.type === "ask_spoken" || e.type === "ask_dropped"),
+			);
+			expect(events.filter((e) => e.type === "ask_spoken")).toHaveLength(
+				correctsReply ? 1 : 0,
+			);
+			expect(store.conversation().wait).toEqual(wait);
+			if (correctsReply) {
+				expect(store.recentChat(1)[0]?.text).toContain("1980年");
+				expect(store.recentChat(1)[0]?.text).toContain(
+					"https://example.org/history",
+				);
+			}
+			expect(store.draftAsks()).toHaveLength(0);
+			expect(calls.filter((c) => c === "ask_gate")).toHaveLength(1);
+		} finally {
+			await runtime.stop();
+		}
+	});
+}
+
+test("the same first Think can check an unverified factual answer, without asking permission or scheduling a second Think", async () => {
+	const finish = Promise.withResolvers<Awaited<ReturnType<NoteWriter>>>();
+	const searches: string[] = [];
+	const { runtime, store, state, calls, events } = fixture({
+		interval: 25,
+		stepDelayMs: null,
+		webResearch: async (goal) => {
+			searches.push(goal);
+			return finish.promise;
+		},
+	});
+	state.tools = async (request) => {
+		expect(request.replySchema).toBeUndefined();
+		expect(request.instructions).toContain("検索の明示依頼や許可を待たず");
+		return done("1995年だと思います。必要なら資料を確認します。");
+	};
+	await runtime.submitUserMessage(
+		"川辺市立資料館が開館したのはいつ？ 手元の管理番号は private-123",
+	);
+	expect(calls).toEqual(["executive"]);
+	const id = store.latestUserId()!;
+	state.next = "verify";
+	state.think = { goal: verifyGoal, workSourceId: id, waitForInput: true };
+	runtime.start();
+	try {
+		await waitFor(() => searches.length === 1);
+		expect(searches).toEqual([verifyGoal]);
+		expect(state.verificationOffered).toEqual([true]);
+		expect(store.research()[0]).toMatchObject({
+			verification: true,
+			web: true,
+			userTurnId: id,
+		});
+		expect(store.research()[0]?.notify).toBeUndefined();
+		expect(store.draftAsks()).toEqual([]);
+		expect(calls).not.toContain("optional_work_relevance");
+		state.next = "rest";
+		finish.resolve(checkedNote);
+		await waitFor(() => store.draftAsks().length === 1);
+		const draft = store.draftAsks()[0]!;
+		expect(draft.finding?.refs).toEqual(["https://example.org/history"]);
+		expect(draft.report).toBeUndefined();
+		expect(draft.userTurnId).toBe(id);
+		expect(store.searchMemories("資料館の沿革")[0]?.wiki?.id).toBe(
+			draft.finding?.id,
+		);
+		expect(runtime.drive.hasNewMaterial()).toBeFalse();
+		expect(events.filter((e) => e.type === "ask_created")).toHaveLength(1);
+		expect(calls.filter((c) => c === "think_decision")).toHaveLength(1);
+		expect(calls).not.toContain("ask_draft_output");
+		expect(calls).not.toContain("ask_gate");
+		state.gate = async (prompt) => {
+			expect(prompt).toContain("https://example.org/history");
+			return {
+				...gateReply(draft.id),
+				utterance: "先ほどの回答を訂正します。" + checkedNote.summary,
+			};
+		};
+		runtime.setUserTyping(true);
+		state.time += 26000;
+		runtime.setUserTyping(false);
+		await waitFor(() => events.some((e) => e.type === "ask_spoken"));
+		expect(store.recentChat(1)[0]?.text).toContain("1980年");
+		expect(calls.filter((c) => c === "ask_gate")).toHaveLength(1);
+		expect(searches).toHaveLength(1);
+	} finally {
+		finish.resolve(undefined);
+		await runtime.stop();
+	}
+});
+
+for (const mode of [
+	"new message",
+	"quiet",
+	"listen",
+	"unverified",
+	"promoted",
+] as const) {
+	test("background verification respects " + mode, async () => {
+		const finish = Promise.withResolvers<Awaited<ReturnType<NoteWriter>>>();
+		const searches: string[] = [];
+		const { state, store, runtime, events } = fixture({
+			interval: 25,
+			webResearch: async (goal) => {
+				searches.push(goal);
+				return finish.promise;
+			},
+		});
+		await runtime.submitUserMessage("資料館の開館年は？");
+		const id = store.latestUserId()!;
+		state.next = "verify";
+		state.think = {
+			workSourceId: id,
+			goal: verifyGoal,
+			waitForInput: true,
+			...(mode === "listen"
+				? { wait: { mode, sourceId: id, until: "次の相談" } }
+				: {}),
+		};
+		runtime.start();
+		try {
+			await waitFor(() => searches.length === 1);
+			state.next = "rest";
+			state.think = { waitForInput: true };
+			if (mode === "new message")
+				await runtime.submitUserMessage("今日は庭の話にしよう");
+			if (mode === "quiet") runtime.setQuiet(15);
+			if (mode === "promoted") {
+				let called = false;
+				const quote = "その調査の結果を聞いたら教えて";
+				state.tools = async (request) => {
+					if (called) return done("結果を保管します");
+					called = true;
+					expect(JSON.stringify(request.input)).toContain("verification");
+					return tool("request_research", {
+						goal: verifyGoal,
+						quote,
+						web: true,
+						notify: "asked",
+					});
+				};
+				await runtime.submitUserMessage(quote);
+				expect(store.research()[0]?.notify).toBe("asked");
+				expect(store.research()[0]?.verification).toBeUndefined();
+			}
+			finish.resolve(
+				mode === "unverified"
+					? { ...checkedNote, markdown: "出典なし" }
+					: checkedNote,
+			);
+			await waitFor(() => store.research().length === 0);
+			expect(searches).toEqual([verifyGoal]);
+			expect(store.listWiki()).toHaveLength(mode === "unverified" ? 0 : 1);
+			expect(events.some((e) => e.type === "ask_spoken")).toBeFalse();
+			if (mode === "promoted") {
+				expect(store.draftAsks()).toHaveLength(1);
+				expect(store.draftAsks()[0]?.report).toBeDefined();
+			} else expect(store.draftAsks()).toEqual([]);
+		} finally {
+			finish.resolve(undefined);
+			await runtime.stop();
+		}
+	});
+}
+
+test("verification is scoped to one real answer and disabled after a tool call, on startup, or with no writer", async () => {
+	const { state, runtime, store } = fixture({
+		webResearch: async () => {
+			throw Error("unexpected search");
+		},
+	});
+	try {
+		const step = () => runtime.drive.step(controller().signal);
+		await step();
+		await runtime.submitUserMessage("こんにちは");
+		await step();
+		await step();
+		let first = true;
+		state.tools = async () => {
+			if (!first) return done("過去のメモを確認しました");
+			first = false;
+			return tool("memory_search", { query: "資料館" });
+		};
+		await runtime.submitUserMessage("前のメモを参照して");
+		await step();
+		expect(state.verificationOffered).toEqual([false, true, false, false]);
+		expect(store.research()).toEqual([]);
+	} finally {
+		await runtime.stop();
+	}
+	const local = fixture();
+	await local.runtime.submitUserMessage("こんにちは");
+	await local.runtime.drive.step(controller().signal);
+	expect(local.state.verificationOffered).toEqual([false]);
+	await local.runtime.stop();
 });

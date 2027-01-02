@@ -13,7 +13,7 @@ export type ProgressSink = (event: TurnProgress) => void;
 
 // The followup schema puts the reply string first. Decode only complete JSON
 // escapes. If the field order changes, wait for the validated final reply.
-function replyDecoder() {
+export function replyDecoder() {
 	let buffer = "";
 	let started = false;
 	let done = false;

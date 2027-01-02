@@ -5,11 +5,13 @@ import {
 	readdirSync,
 	readFileSync,
 	renameSync,
-	rmSync,
+	lstatSync,
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { createExperienceBook, experienceStateSchema } from "./experience.ts";
+import { sandboxFileVersion } from "./sandbox.ts";
+import { withdrawal } from "./withdrawal.ts";
 import { createMemoryIndex } from "./memory-index.ts";
 import { rankByRelevance, textSimilarity } from "./search.ts";
 import {
@@ -19,6 +21,7 @@ import {
 	type AskDraft,
 	type AskDraftKind,
 	type ChatTurn,
+	type ConversationState,
 	type DevProposal,
 	type DevProposalStatus,
 	type FeedItem,
@@ -320,8 +323,47 @@ function parseWikiFile(fallbackId: string, raw: string): WikiNote | null {
 	}
 }
 
+const owner = ".person-store-v1";
+const ownedFiles = [
+	"memory.jsonl",
+	"memory-cursor.json",
+	"unknowns.json",
+	"knowledge-unknowns.json",
+	"interests.json",
+	"feeds.json",
+	"research.json",
+	"dev-proposals.json",
+	"asks.json",
+	"chat.jsonl",
+	"trace.jsonl",
+	"usage.jsonl",
+	"reservations.json",
+	"experiences.json",
+	"conversation.json",
+	"withdrawals.json",
+	"wiki",
+	"sandbox",
+];
+
 export function resetPersonData(dataDir: string) {
-	rmSync(dataDir, { recursive: true, force: true });
+	const dir = resolve(dataDir);
+	if (!existsSync(dir)) return;
+	if (lstatSync(dir).isSymbolicLink()) throw Error("fresh_symlink");
+	if (!readdirSync(dir).length) return;
+	const marker = join(dir, owner);
+	if (
+		!lstatSync(marker, { throwIfNoEntry: false })?.isFile() ||
+		readFileSync(marker, "utf8") !== "person-v1"
+	)
+		throw Error(
+			"fresh_unowned_directory: Person 専用の新しい保存先を指定してください",
+		);
+	const paths = ownedFiles.filter((name) => existsSync(join(dir, name)));
+	if (!paths.length) return;
+	const archive = join(dir, ".before-fresh-" + crypto.randomUUID());
+	mkdirSync(archive, { mode: 0o700 });
+	for (const name of paths) renameSync(join(dir, name), join(archive, name));
+	return archive;
 }
 
 interface FeedsState {
@@ -370,7 +412,24 @@ export interface PersonStore {
 		readonly created: boolean;
 		readonly replaced: boolean;
 	};
-	forgetMemories(queryOrId: string, turnId?: string): number;
+	forgetMemories(
+		queryOrId: string,
+		turnId?: string,
+		fragments?: readonly string[],
+	): number;
+	withdrawForTurn(
+		queryOrId: string,
+		turnId?: string,
+		fragments?: readonly string[],
+		remaining?: string,
+	): { count: number; remaining?: string };
+	readonly withdrawalRevision: number;
+	onWithdrawal(fn: () => void): () => void;
+	conversation(): ConversationState;
+	setConversation(state: ConversationState): void;
+	cancelReport(id: string): boolean;
+	confirmReturn(currentTurnId: string): void;
+	expireDrafts(reason: string): void;
 	isSuppressed(ref: string): boolean;
 	recentMemories(limit?: number): MemoryEntry[];
 	userMemories(limit?: number): MemoryEntry[];
@@ -524,7 +583,10 @@ export interface PersonStore {
 	// Pre-created Ask Drafts
 	listAsks(): AskDraft[];
 	draftAsks(): AskDraft[];
+	hasTurnDraft(): boolean;
 	enqueueAsk(input: {
+		notBefore?: number;
+		verifiesReply?: string;
 		kind: AskDraftKind;
 		topic: string;
 		text: string;
@@ -557,9 +619,14 @@ export interface PersonStore {
 	appendChat(turn: Omit<ChatTurn, "id"> & { id?: string }): ChatTurn;
 	recentChat(limit?: number): ChatTurn[];
 	appendTrace(event: Record<string, unknown>): void;
-	appendUsage(row: UsageRow): void;
+	reserveUsage(ceiling: number, limit: number): string | number;
+	appendUsage(row: UsageRow, reservation?: string): void;
 	spentUsd(): number;
-	usageSummary(): { readonly calls: number; readonly usd: number };
+	usageSummary(): {
+		readonly calls: number;
+		readonly usd: number;
+		readonly reservedUsd: number;
+	};
 }
 
 export function createPersonStore(
@@ -581,9 +648,55 @@ export function createPersonStore(
 	const asksPath = join(root, "asks.json");
 	const chatPath = join(root, "chat.jsonl");
 	const tracePath = join(root, "trace.jsonl");
+	const conversationPath = join(root, "conversation.json");
+	let state: ConversationState = existsSync(conversationPath)
+		? JSON.parse(readFileSync(conversationPath, "utf8"))
+		: {};
+	const withdrawalsPath = join(root, "withdrawals.json");
+	const withdrawn = new Set<string>(
+		existsSync(withdrawalsPath)
+			? JSON.parse(readFileSync(withdrawalsPath, "utf8"))
+			: [],
+	);
+	let withdrawalRevision = 0;
+	const withdrawalHooks = new Set<() => void>();
 	const usagePath = join(root, "usage.jsonl");
+	const reservationsPath = join(root, "reservations.json");
+	// One writer per Person store. Reserve synchronously before starting any HTTP.
+	// A crash between usage append and release may overcount, never undercount.
+	let totals: { calls: number; usd: number } | undefined;
+	const usage = () => {
+		if (!totals) {
+			const rows: UsageRow[] = existsSync(usagePath)
+				? readFileSync(usagePath, "utf8")
+						.split("\n")
+						.filter(Boolean)
+						.map((l) => JSON.parse(l))
+				: [];
+			let usd = 0;
+			for (const row of rows) {
+				if (!Number.isFinite(row.usd) || row.usd < 0)
+					throw Error("invalid_usage");
+				usd += row.usd;
+			}
+			totals = { calls: rows.length, usd };
+		}
+		return totals;
+	};
+	const reservations = (): Record<string, number> =>
+		existsSync(reservationsPath)
+			? JSON.parse(readFileSync(reservationsPath, "utf8"))
+			: {};
+	const reserved = (pending: Record<string, number>) =>
+		Object.values(pending).reduce((total, amount) => {
+			if (!Number.isFinite(amount) || amount <= 0)
+				throw Error("invalid_reservation");
+			return total + amount;
+		}, 0);
 
 	ensureDir(root);
+	if (!readdirSync(root).length)
+		writeFileSync(join(root, owner), "person-v1", { flag: "wx", mode: 0o600 });
 	ensureDir(wikiDir);
 	ensureDir(sandboxDir);
 
@@ -604,6 +717,7 @@ export function createPersonStore(
 			const rows = loadMemories();
 			const current = new Map(loadWikiNotes().map((note) => [note.id, note]));
 			const live = rows.filter((m) => {
+				if (withdrawn.has(m.id)) return false;
 				if (!m.wiki) return true;
 				const note = current.get(m.wiki.id);
 				if (!note || m.wiki.revision !== (note.revision ?? "legacy"))
@@ -630,7 +744,7 @@ export function createPersonStore(
 	let suppressed: Set<string> | undefined;
 	const blockedRefs = () => {
 		if (!suppressed) {
-			suppressed = new Set<string>();
+			suppressed = new Set<string>(withdrawn);
 			const rows = loadMemories();
 			const byId = new Map(rows.map((m) => [m.id, m]));
 			for (const m of rows) {
@@ -694,40 +808,65 @@ export function createPersonStore(
 		suppressed = undefined;
 		wikiSnapshot = undefined;
 		speechRevision++;
-		const refs = blockedRefs();
 		const asks = loadAsks();
-		let changed = false;
-		const reopen = new Map<string, Research>();
-		for (const [i, a] of asks.entries()) {
-			if (a.status !== "draft") continue;
-			if (a.report) {
-				// Recheck the same promise without replaying a withdrawn result.
-				if (!a.request?.localRefs?.some(unavailable)) continue;
-				const { localRefs: _localRefs, ...request } = a.request;
-				reopen.set(request.id, request);
-			} else if (!a.refs.some((ref) => refs.has(ref))) {
-				// The version gate handles revised findings. A still-current note
-				// can independently lose its underlying memory.
-				if (!a.finding) continue;
-				const pointer = `wiki:${a.finding.id}@${a.finding.revision}`;
-				if (refs.has(pointer) || !unavailable(pointer)) continue;
-			}
-
-			asks[i] = {
-				...a,
-				status: "dropped",
-				decisionReason: "source_withdrawn",
-				updatedAt: now(),
-			};
-			changed = true;
-		}
-		if (reopen.size)
-			store.saveResearch([
-				...store.research().filter((r) => !reopen.has(r.id)),
-				...reopen.values(),
-			]);
-		if (changed) saveAsks(asks);
+		const refs = blockedRefs();
+		refreshDrafts(
+			asks.filter((a) => a.status === "draft"),
+			asks,
+			refs,
+		);
 	};
+
+	// Reuse one validity rule for revisions, withdrawals and both delivery
+	// paths. Keep the original assignment, never the stale result or plan.
+	const staleSource = (a: AskDraft) =>
+		a.request?.localRefs?.some(unavailable) ||
+		(a.finding &&
+			unavailable("wiki:" + a.finding.id + "@" + a.finding.revision));
+	function refreshDrafts(
+		drafts: readonly AskDraft[],
+		all?: AskDraft[],
+		blocked?: Set<string>,
+	) {
+		const stale = drafts.filter(
+			(a) =>
+				(a.request && staleSource(a)) ||
+				(!a.report &&
+					blocked &&
+					(a.refs.some((r) => blocked.has(r)) || staleSource(a))),
+		);
+		if (!stale.length) return;
+		const tasks = store.research().slice();
+		const priorSize = tasks.length;
+		const invalid = new Map<string, string>();
+		for (const a of stale) {
+			const source =
+				a.finding && "wiki:" + a.finding.id + "@" + a.finding.revision;
+			const revoked =
+				(source && withdrawn.has(source)) ||
+				a.refs.some((ref) => withdrawn.has(ref)) ||
+				a.request?.localRefs?.some((ref) => withdrawn.has(ref));
+			invalid.set(a.id, revoked ? "source_withdrawn" : "source_revised");
+			if (!a.request || tasks.some((t) => t.id === a.request!.id)) continue;
+			const { localRefs: _old, ...request } = a.request;
+			if (request.userTurnId && withdrawn.has(request.userTurnId)) continue;
+			tasks.push(request);
+		}
+		if (tasks.length > priorSize) store.saveResearch(tasks);
+		saveAsks(
+			(all ?? loadAsks()).map((a) => {
+				const reason = invalid.get(a.id);
+				return reason
+					? {
+							...a,
+							status: "dropped",
+							decisionReason: reason,
+							updatedAt: now(),
+						}
+					: a;
+			}),
+		);
+	}
 
 	const loadInterests = () =>
 		readJsonOr<(Partial<InterestNode> & { id: string; topic: string })[]>(
@@ -816,14 +955,22 @@ export function createPersonStore(
 			note ? { revision: note.revision ?? "legacy", refs: note.refs } : null,
 		);
 	}
-	const unavailable = (id: string) => {
-		const blocked = blockedRefs();
-		if (blocked.has(id)) return true;
-		if (!id.startsWith("wiki:") || !id.includes("@")) return false;
-		const key = id.slice(5, id.lastIndexOf("@"));
+	const invalidFile = (ref: string) => {
+		if (!ref.startsWith("file:")) return false;
+		const end = ref.indexOf(":", 5);
+		if (end === -1) return true;
+		try {
+			return (
+				sandboxFileVersion(sandboxDir, ref.slice(end + 1)) !== ref.slice(5, end)
+			);
+		} catch {
+			return true;
+		}
+	};
+	const versionOf = (key: string) => {
 		let version = wikiVersions.get(key);
 		if (version === undefined) {
-			if (safeWikiId(key) !== key) return true;
+			if (safeWikiId(key) !== key) return null;
 			try {
 				const note = wikiSnapshot
 					? wikiSnapshot.find((n) => n.id === key)
@@ -837,11 +984,29 @@ export function createPersonStore(
 			}
 			rememberVersion(key, version);
 		}
-		return (
-			!version ||
-			id !== `wiki:${key}@${version.revision ?? "legacy"}` ||
-			version.refs.some((r) => blocked.has(r))
-		);
+		return version;
+	};
+	const unavailable = (ref: string) => {
+		const blocked = blockedRefs();
+		if (blocked.has(ref) || invalidFile(ref)) return true;
+		if (!ref.startsWith("wiki:") || !ref.includes("@")) return false;
+		// Follow only versioned evidence. Ordinary Wiki links are navigation.
+		// A visited set handles cycles without expanding an entire topic tree.
+		const queue = new Set([ref]);
+		for (const id of queue) {
+			const version = versionOf(id.slice(5, id.lastIndexOf("@")));
+			if (
+				!version ||
+				id.slice(id.lastIndexOf("@") + 1) !== (version.revision ?? "legacy")
+			)
+				return true;
+			for (const source of version.refs) {
+				if (blocked.has(source) || invalidFile(source)) return true;
+				if (source.startsWith("wiki:") && source.includes("@"))
+					queue.add(source);
+			}
+		}
+		return false;
 	};
 	const experience = createExperienceBook({
 		read: () => {
@@ -867,6 +1032,9 @@ export function createPersonStore(
 		asks: () => (experienceAsks ??= loadAsks()),
 	});
 	let pending: AskDraft[] | undefined;
+	const live = (a: AskDraft) =>
+		a.status === "draft" &&
+		(!!a.report || (!a.holds && a.userTurnId === store.latestUserId()));
 	const loadAsks = () => {
 		const items = readJsonOr<AskDraft[]>(asksPath, []);
 		if (!recovered) {
@@ -887,9 +1055,7 @@ export function createPersonStore(
 		pending = undefined;
 		const kept = items.filter(
 			(a, i) =>
-				i >= items.length - MAX_ASKS ||
-				a.status === "draft" ||
-				a.status === "sending",
+				i >= items.length - MAX_ASKS || live(a) || a.status === "sending",
 		);
 		if (kept.length !== items.length)
 			experience.retainDeliveries(items.slice(0, -MAX_ASKS));
@@ -902,7 +1068,7 @@ export function createPersonStore(
 		const refs = blockedRefs();
 		return (
 			!refs.has(`wiki:${note.id}@${note.revision ?? "legacy"}`) &&
-			!note.refs.some((ref) => refs.has(ref))
+			!note.refs.some(unavailable)
 		);
 	};
 	const loadWikiNotes = (): WikiNote[] => {
@@ -1082,6 +1248,25 @@ export function createPersonStore(
 	};
 
 	const store: PersonStore = {
+		get withdrawalRevision() {
+			return withdrawalRevision;
+		},
+		onWithdrawal(fn) {
+			withdrawalHooks.add(fn);
+			return () => {
+				withdrawalHooks.delete(fn);
+			};
+		},
+		conversation() {
+			return state;
+		},
+		setConversation(next) {
+			writeJsonAtomic(conversationPath, next);
+			// Clearing an existing wait cannot race a previously eligible
+			// speech decision. Keep the newly delegated simple turn on its fast path.
+			if (!state.wait || next.wait) speechRevision++;
+			state = next;
+		},
 		dataDir: root,
 		experience,
 		consolidatedUserId() {
@@ -1102,7 +1287,12 @@ export function createPersonStore(
 		},
 		openQuestion() {
 			if (!indexed) loadChat();
-			if (question?.refs.some((ref) => blockedRefs().has(ref))) question = null;
+			if (
+				question &&
+				(blockedRefs().has(question.id) ||
+					question.refs.some((ref) => blockedRefs().has(ref)))
+			)
+				question = null;
 			return question;
 		},
 		latestUserId() {
@@ -1360,41 +1550,143 @@ export function createPersonStore(
 		isSuppressed(ref) {
 			return unavailable(ref);
 		},
-		forgetMemories(queryOrId, turnId) {
+		forgetMemories(queryOrId, turnId, fragments) {
+			return this.withdrawForTurn(queryOrId, turnId, fragments).count;
+		},
+		withdrawForTurn(queryOrId, turnId, fragments = [], remaining) {
 			const q = queryOrId.trim().toLowerCase();
-			if (!q) return 0;
+			if (!q || withdrawn.has(q)) return { count: 0 };
 			const rows = loadMemories();
-			// A legacy note may have no physical index row yet. Persist a
-			// tombstone only for matches so it cannot reappear on restart.
 			const ids = new Set(rows.map((r) => r.id));
-			const legacy = memories().all.filter((m) => m.wiki && !ids.has(m.id));
-			let count = 0;
-			const next = [...rows, ...legacy].map((row) => {
-				if (row.forgotten) return row;
-				const matchId = row.id.toLowerCase() === q;
-				const matchText = row.text.toLowerCase().includes(q);
-				const matchTag = row.tags.some((t) => t.toLowerCase().includes(q));
-				if (matchId || matchText || matchTag) {
-					count++;
-					return {
-						...row,
-						forgotten: true,
-						refs: turnId ? [...row.refs, turnId] : row.refs,
-					};
-				}
-				return row;
-			});
-			if (count > 0) {
-				// Withdrawing a source can also invalidate pointers to notes
-				// that cite it, even when the note text did not match.
-				index = undefined;
+			const all = [
+				...rows,
+				...memories().all.filter((m) => m.wiki && !ids.has(m.id)),
+			];
+			const chat = loadChat().filter((m) => !withdrawn.has(m.id));
+			const plan = withdrawal(q, all, chat, loadWikiNotes(), turnId, fragments);
+			const selected = all.filter((r) => !r.forgotten && plan.ids.has(r.id));
+			const { contains } = plan;
+			const related = (value: { id: string }) =>
+				plan.ids.has(value.id) || contains(value);
+			const forgottenExperiences = experience.forget(q, plan.matches);
+			const count =
+				selected.length + forgottenExperiences ||
+				plan.ids.size ||
+				[
+					...this.research(),
+					...loadInterests(),
+					...loadUnknowns(),
+					...loadKnowledgeUnknowns(),
+					...loadDevProposals(),
+					...loadAsks(),
+				].filter(related).length;
+			if (!count) return { count: 0 };
+			if (turnId) plan.ids.add(turnId);
+			for (const id of plan.ids) withdrawn.add(id);
+			writeJsonAtomic(withdrawalsPath, [...withdrawn]);
+			// Invalidate in-flight work before abort handlers can checkpoint it.
+			withdrawalRevision++;
+			speechRevision++;
+			memoryRevision++;
+			suppressed = undefined;
+			index = undefined;
+			wikiSnapshot = undefined;
+			for (const fn of withdrawalHooks) fn();
+			if (selected.length) {
+				const selectedIds = new Set(selected.map((m) => m.id));
 				rewriteMemories(
-					next.filter((row, i) => i < rows.length || row.forgotten),
+					all
+						.filter((r, i) => i < rows.length || selectedIds.has(r.id))
+						.map((r) =>
+							selectedIds.has(r.id) ? { ...r, forgotten: true } : r,
+						),
 				);
 			}
-			const forgottenExperiences = experience.forget(q);
-			if (forgottenExperiences) memoryRevision++;
-			return count + forgottenExperiences;
+			if (
+				state.wait &&
+				(withdrawn.has(state.wait.sourceId) || contains(state.wait))
+			) {
+				const { wait: _wait, ...rest } = state;
+				this.setConversation(rest);
+			}
+			// The original promise can survive withdrawal of its evidence. A withdrawn
+			// assignment or an unsafe goal cannot be put back into the planning prompt.
+			const unsafe = (r: Research) =>
+				!!(r.userTurnId && withdrawn.has(r.userTurnId)) ||
+				contains([r.goal, r.quote, r.files]);
+			const safeTasks = this.researchForPrompt()
+				.filter((r) => !unsafe(r))
+				.map((r) => {
+					if (!contains(r)) return r;
+					const { next: _next, localRefs: _refs, evidence, ...rest } = r;
+					return {
+						...rest,
+						evidence: (evidence ?? []).filter((e) => !contains(e)),
+					};
+				});
+			const asks = loadAsks();
+			for (const a of asks) {
+				if (
+					a.status !== "draft" ||
+					!a.request ||
+					unsafe(a.request) ||
+					!related(a)
+				)
+					continue;
+				const { localRefs: _refs, ...request } = a.request;
+				if (!safeTasks.some((r) => r.id === request.id))
+					safeTasks.push(request);
+			}
+			this.saveResearch(safeTasks);
+			const cleanAsks = asks.map((a): AskDraft => {
+				if (
+					!related(a) &&
+					!a.refs.some((ref) => withdrawn.has(ref)) &&
+					!(a.request && unsafe(a.request))
+				)
+					return a;
+				// Retain only the status receipt for audit and duplicate prevention.
+				return {
+					id: a.id,
+					kind: a.kind,
+					status: a.status === "draft" ? ("dropped" as const) : a.status,
+					decisionReason: "source_withdrawn",
+					createdAt: a.createdAt,
+					updatedAt: now(),
+					text: "",
+					topic: "",
+					whyForUser: "",
+					refs: [],
+					origin: a.origin,
+					interestId: null,
+				};
+			});
+			if (cleanAsks.some((a, i) => a !== asks[i])) saveAsks(cleanAsks);
+			const clean = <T extends { id: string }>(
+				items: T[],
+				save: (rows: T[]) => void,
+			) => {
+				const kept = items.filter((item) => !related(item));
+				if (kept.length !== items.length) save(kept);
+			};
+			clean(loadUnknowns(), saveUnknowns);
+			clean(loadKnowledgeUnknowns(), saveKnowledgeUnknowns);
+			clean(loadInterests(), saveInterests);
+			clean(loadDevProposals(), saveDevProposals);
+			// Do not put any withdrawn literal back into the next model input.
+			if (
+				remaining &&
+				!plan.matches(remaining) &&
+				![q, ...fragments].some(
+					(s) => s && remaining.toLowerCase().includes(s.toLowerCase()),
+				) &&
+				chat.some(
+					(m) =>
+						m.id === turnId && m.role === "user" && m.text.includes(remaining),
+				)
+			)
+				return { count, remaining };
+			return { count };
 		},
 
 		recentMemories(limit = 12) {
@@ -1548,45 +1840,8 @@ export function createPersonStore(
 			rememberVersion(id, note);
 			recordWiki(note, prev, input.lookup);
 			wikiRevision++;
-			// A promised result whose source changed goes back to the same
-			// research request. Never present the old conclusion as the new one.
-			if (prev) {
-				const affected = this.draftAsks().filter((a) => a.finding?.id === id);
-				if (affected.length) speechRevision++;
-				const reviews = affected.flatMap((a) =>
-					a.request
-						? [
-								{
-									id: a.request.id,
-									goal: a.request.goal,
-									...(a.request.userTurnId
-										? { userTurnId: a.request.userTurnId }
-										: {}),
-									next: `Wiki ${id} が改訂されたので、現在の根拠で結論を再確認する`,
-								},
-							]
-						: [],
-				);
-				if (reviews.length) {
-					const ids = new Set(reviews.map((r) => r.id));
-					this.saveResearch([
-						...this.research().filter((r) => !ids.has(r.id)),
-						...reviews,
-					]);
-					saveAsks(
-						loadAsks().map((a) =>
-							a.status === "draft" && a.request && ids.has(a.request.id)
-								? {
-										...a,
-										status: "dropped",
-										decisionReason: "source_revised",
-										updatedAt: note.updatedAt,
-									}
-								: a,
-						),
-					);
-				}
-			}
+			// Legacy notes may have no persisted pointer for recordWiki to replace.
+			if (prev) this.draftAsks();
 			return note;
 		},
 
@@ -1720,7 +1975,9 @@ export function createPersonStore(
 				const evidence = (task.evidence ?? []).filter((e) =>
 					e.localRefs?.length
 						? !e.localRefs.some(unavailable)
-						: e.tool !== "memory_search" && e.tool !== "wiki_read",
+						: e.tool !== "memory_search" &&
+							e.tool !== "wiki_read" &&
+							e.tool !== "sandbox_read",
 				);
 				if (
 					evidence.length === (task.evidence?.length ?? 0) &&
@@ -1826,11 +2083,80 @@ export function createPersonStore(
 			return loadAsks();
 		},
 
+		// Reuse the bounded snapshot already read for draftAsks. A held or
+		// delivered sentence also occupies this turn, including after restart.
+		hasTurnDraft() {
+			const user = this.latestUserId();
+			return (experienceAsks ??= loadAsks()).some(
+				(a) =>
+					!a.report &&
+					!a.proposalId &&
+					a.userTurnId === user &&
+					// With no conversation, distinct autonomous findings can still be reviewed.
+					(user !== null || !a.finding),
+			);
+		},
 		draftAsks() {
-			pending ??= loadAsks().filter((a) => a.status === "draft");
+			pending ??= (experienceAsks ??= loadAsks()).filter(live);
+			refreshDrafts(pending);
+			pending ??= (experienceAsks ??= loadAsks()).filter(live);
 			return pending.slice();
 		},
 
+		confirmReturn(currentTurnId) {
+			// A request made in this very message refers to a future return.
+			const returning = (r?: Research) =>
+				r?.notify === "return" && !r.returned && r.userTurnId !== currentTurnId;
+			const drafts = this.draftAsks();
+			const tasks = this.research();
+			if (tasks.some(returning))
+				this.saveResearch(
+					tasks.map((r) => (returning(r) ? { ...r, returned: true } : r)),
+				);
+			if (drafts.some((a) => returning(a.request)))
+				saveAsks(
+					loadAsks().map((a) =>
+						live(a) && a.request && returning(a.request)
+							? { ...a, request: { ...a.request, returned: true } }
+							: a,
+					),
+				);
+		},
+		cancelReport(id) {
+			const items = loadAsks();
+			const pending = items.filter(
+				(a) => a.status === "draft" && a.request?.id === id,
+			);
+			if (!pending.length) return false;
+			saveAsks(
+				items.map((a) =>
+					pending.includes(a)
+						? {
+								...a,
+								status: "dropped",
+								decisionReason: "cancelled",
+								updatedAt: now(),
+							}
+						: a,
+				),
+			);
+			return true;
+		},
+		expireDrafts(reason) {
+			if (!this.draftAsks().some((a) => !a.report)) return;
+			saveAsks(
+				loadAsks().map((a) =>
+					live(a) && !a.report
+						? {
+								...a,
+								status: "dropped",
+								decisionReason: reason,
+								updatedAt: now(),
+							}
+						: a,
+				),
+			);
+		},
 		enqueueAsk(input) {
 			if (!input.report && input.refs?.some((ref) => blockedRefs().has(ref)))
 				return { ask: null, created: false, reason: "source_withdrawn" };
@@ -1839,11 +2165,12 @@ export function createPersonStore(
 			const whyForUser = input.whyForUser.trim().slice(0, 240);
 			const at = input.at ?? now();
 			const items = loadAsks();
-			const openDrafts = items.filter((a) => a.status === "draft");
+			const openDrafts = items.filter(live);
 			const needle = `${topic} ${text}`;
 			const existing = input.report
 				? items.find(
 						(a) =>
+							a.status !== "dropped" &&
 							a.report?.requestId === input.report?.requestId &&
 							a.report?.resultRef === input.report?.resultRef &&
 							a.report?.resultRevision === input.report?.resultRevision,
@@ -1853,7 +2180,9 @@ export function createPersonStore(
 							(a) =>
 								!a.report &&
 								a.proposalId === input.proposalId &&
-								(a.status === "draft" || a.status === "spoken"),
+								((a.status === "draft" &&
+									a.userTurnId === this.latestUserId()) ||
+									a.status === "spoken"),
 						)
 						.slice(-20)
 						.find(
@@ -1882,6 +2211,11 @@ export function createPersonStore(
 				};
 			}
 			const ask: AskDraft = {
+				...(!input.report ? { userTurnId: this.latestUserId() } : {}),
+				...(input.verifiesReply ? { verifiesReply: input.verifiesReply } : {}),
+				...(input.notBefore !== undefined
+					? { notBefore: input.notBefore }
+					: {}),
 				id: `ask-${crypto.randomUUID().slice(0, 8)}`,
 				createdAt: at,
 				updatedAt: at,
@@ -1926,6 +2260,11 @@ export function createPersonStore(
 			if (idx < 0) return null;
 			const prev = items[idx]!;
 			if (prev.status !== "draft" && prev.status !== "sending") return null;
+			if (
+				status === "sending" &&
+				(!live(prev) || staleSource(prev) || (prev.notBefore ?? 0) > at)
+			)
+				return null;
 			if (prev.report && status === "dropped") return null;
 			const updated: AskDraft = {
 				...prev,
@@ -1967,6 +2306,8 @@ export function createPersonStore(
 				refs: [...turn.refs],
 			};
 			appendJsonl(chatPath, full);
+			// Prior drafts remain as audit records only. No disk rewrite on the reply path.
+			if (full.role === "user") pending = undefined;
 			speechRevision++;
 			if (indexed) {
 				observe(full);
@@ -1994,26 +2335,35 @@ export function createPersonStore(
 			appendJsonl(tracePath, { at: now(), ...event });
 		},
 
-		appendUsage(row) {
+		reserveUsage(ceiling, limit) {
+			const pending = reservations();
+			const used = usage().usd + reserved(pending);
+			if (limit > 0 && used + ceiling > limit) return used;
+			const id = crypto.randomUUID();
+			writeJsonAtomic(reservationsPath, { ...pending, [id]: ceiling });
+			return id;
+		},
+		appendUsage(row, reservation) {
+			const pending = reservations();
+			if (
+				reservation &&
+				(!pending[reservation] || row.usd > pending[reservation]!)
+			)
+				throw Error("invalid_settlement");
+			const summary = usage();
 			appendJsonl(usagePath, row);
+			summary.calls++;
+			summary.usd += row.usd;
+			if (reservation) {
+				delete pending[reservation];
+				writeJsonAtomic(reservationsPath, pending);
+			}
 		},
-
 		spentUsd() {
-			return readJsonl<UsageRow>(usagePath).reduce(
-				(sum, r) => sum + (Number.isFinite(r.usd) ? r.usd : 0),
-				0,
-			);
+			return usage().usd + reserved(reservations());
 		},
-
 		usageSummary() {
-			const rows = readJsonl<UsageRow>(usagePath);
-			return {
-				calls: rows.length,
-				usd: rows.reduce(
-					(sum, r) => sum + (Number.isFinite(r.usd) ? r.usd : 0),
-					0,
-				),
-			};
+			return { ...usage(), reservedUsd: reserved(reservations()) };
 		},
 	};
 	return store;

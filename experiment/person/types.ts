@@ -104,7 +104,27 @@ export interface InterestNode {
 	readonly notes: readonly string[];
 }
 
+export interface ConversationState {
+	readonly speechDelay?: { readonly userId: string; readonly until: number };
+	readonly quiet?: Partial<Record<"manual" | "timed" | "away", number>>;
+	readonly wait?: {
+		// Only partner/listen are continuing agreements. A question or
+		// uncertain classification guards just the current exchange.
+		readonly mode: "partner" | "listen" | "question" | "unconfirmed";
+		readonly sourceId: string;
+		readonly until: string;
+	};
+}
+
 export interface Research {
+	readonly web?: true;
+	// A check selected after answering has no promised delivery.
+	readonly verification?: true;
+	readonly notify?: "completion" | "return" | "asked";
+	readonly notifyAt?: number;
+	readonly quote?: string;
+	readonly files?: readonly string[];
+	readonly returned?: boolean;
 	readonly id: string;
 	readonly goal: string;
 	readonly userTurnId?: string;
@@ -116,6 +136,11 @@ export interface Research {
 }
 
 export interface GatheredEvidence {
+	readonly file?: {
+		readonly path: string;
+		readonly version: string;
+		readonly complete: boolean;
+	};
 	readonly tool: string;
 	readonly summary: string;
 	readonly snippet: string;
@@ -211,6 +236,9 @@ export interface DevProposal {
 }
 
 export interface AskDraft {
+	readonly userTurnId?: string | null;
+	readonly verifiesReply?: string;
+	readonly notBefore?: number;
 	readonly id: string;
 	readonly createdAt: number;
 	readonly updatedAt: number;
@@ -224,7 +252,10 @@ export interface AskDraft {
 	readonly proposalId?: string;
 	readonly finding?: Finding;
 	readonly report?: ReportRef;
-	readonly request?: Pick<Research, "id" | "goal" | "userTurnId" | "localRefs">;
+	readonly request?: Omit<
+		Research,
+		"next" | "evidence" | "waitUntil" | "files"
+	>;
 	readonly status: "draft" | "sending" | "spoken" | "dropped";
 	readonly holds?: number;
 	readonly decisionReason?: string;
@@ -233,6 +264,7 @@ export interface AskDraft {
 export type SpeechPurpose = "question" | "permission" | "share" | "report";
 
 export interface ChatTurn {
+	readonly replyTo?: string;
 	readonly askId?: string;
 	readonly purpose?: SpeechPurpose;
 	readonly proposalId?: string;
@@ -280,7 +312,7 @@ export interface PersonConfig {
 
 export const defaultPersonConfig = (dataDir: string): PersonConfig => ({
 	dataDir,
-	model: "gpt-6-luna",
+	model: "claude-haiku-5-5",
 	driveEffort: "low",
 	executiveEffort: "medium",
 	maxUsd: 100,
@@ -292,15 +324,40 @@ export const defaultPersonConfig = (dataDir: string): PersonConfig => ({
 	maxDriveToolRounds: 4,
 });
 
+export type DriveTrigger =
+	| "start"
+	| "think"
+	| "fixed"
+	| "research"
+	| "input"
+	| "approval"
+	| "material"
+	| "resume"
+	| "retry"
+	| "withdrawal";
+
 export type DriveEvent =
 	| {
 			readonly type: "drive_start";
+			readonly trigger?: DriveTrigger;
 			readonly at: number;
 			readonly interestId: string | null;
 			readonly topic: string | null;
 	  }
 	| {
 			readonly type: "drive_stage";
+			readonly turn?: {
+				readonly wait: NonNullable<ConversationState["wait"]>["mode"] | null;
+				readonly sourceValid: boolean | null;
+				readonly withheld?:
+					| "invalid_source"
+					| "waiting"
+					| "work_unrelated"
+					| "no_candidate"
+					| "not_grounded"
+					| "unavailable";
+				readonly speech: "question" | "share" | null;
+			};
 			readonly at: number;
 			readonly stage: DriveStage;
 			readonly summary: string;
@@ -330,8 +387,8 @@ export type DriveEvent =
 	| {
 			readonly type: "drive_scheduled";
 			readonly at: number;
-			readonly nextThinkAt: number;
-			readonly source: "think" | "fixed" | "research";
+			readonly nextThinkAt: number | null;
+			readonly source: "think" | "fixed" | "research" | "input";
 	  }
 	| {
 			readonly type: "drive_error";
@@ -375,6 +432,8 @@ export type DriveEvent =
 	  }
 	| {
 			readonly type: "ask_created";
+			readonly earliestAt?: number;
+			readonly notBefore?: number;
 			readonly at: number;
 			readonly id: string;
 			readonly kind: AskDraftKind;
@@ -435,6 +494,7 @@ export type DriveEvent =
 	  }
 	| {
 			readonly type: "quiet_changed";
+			readonly reason?: "manual" | "timed" | "away" | "returned" | "expired";
 			readonly at: number;
 			readonly until: number | null;
 	  }
@@ -498,6 +558,8 @@ export type MemoryConsolidationOutput = z.infer<
 export const thinkDecisionSchema = z.strictObject({
 	// Defaults support replaying decisions produced before scheduling existed.
 	nextThinkInSec: z.number().int().min(1).max(86400).prefault(8),
+	workSourceId: z.string().nullable().prefault(null),
+	waitForInput: z.boolean().prefault(false),
 	initiative: z
 		.enum(["self", "suggestion", "request"])
 		.nullable()
@@ -650,6 +712,10 @@ export const askGateSchema = z.strictObject({
 	reason: z.string(),
 });
 export type AskGateOutput = z.infer<typeof askGateSchema>;
+
+export const correctionGateSchema = askGateSchema.extend({
+	correctsReply: z.boolean(),
+});
 
 export const shareGateSchema = z.strictObject({
 	decision: z.enum(["speak", "hold", "drop"]),
